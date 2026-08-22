@@ -1,0 +1,103 @@
+From 9925e4db491fea78a029ffa706c1354bb02717b9 Mon Sep 17 00:00:00 2001
+From: Luke Craig <lacraig3@gmail.com>
+Date: Fri, 21 Aug 2026 22:39:26 -0400
+Subject: random.c: honour the IGLOO random.mode setting
+
+Wire drivers/char/random.c up to the policy in igloo_random.c. Five call
+sites, no new logic here.
+
+wait_for_random_bytes() is the important one: under emulation the pool
+may never be credited, so its loop never terminates and the caller is
+wedged for the lifetime of the guest. That single early return covers
+getrandom(), /dev/random reads and in-kernel waiters. The two
+!crng_ready() guards are the non-blocking counterparts -- with the wait
+fixed, a caller passing GRND_NONBLOCK or O_NONBLOCK would otherwise
+still spin on -EAGAIN forever.
+
+get_random_bytes_user() is the sole path that hands random bytes to
+userspace on this kernel -- urandom_read_iter(), random_read_iter() and
+the getrandom() syscall all funnel through it -- so substituting the
+deterministic stream there covers every guest-visible source without
+touching in-kernel randomness.
+
+Stubs for CONFIG_IGLOO=n keep the call sites free of #ifdef.
+---
+ drivers/char/random.c | 37 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/char/random.c b/drivers/char/random.c
+index 23ee76b..1099783 100644
+--- a/drivers/char/random.c
++++ b/drivers/char/random.c
+@@ -66,6 +66,13 @@
+ #include <asm/irq.h>
+ #include <asm/irq_regs.h>
+ #include <asm/io.h>
++#ifdef CONFIG_IGLOO
++#include <igloo.h>
++#else
++static inline bool igloo_random_unblocked(void) { return false; }
++static inline bool igloo_random_deterministic(void) { return false; }
++static inline void igloo_random_fill(void *buf, size_t len) { }
++#endif
+ 
+ /*********************************************************************
+  *
+@@ -136,6 +143,14 @@ static void try_to_generate_entropy(void);
+  */
+ int wait_for_random_bytes(void)
+ {
++	/*
++	 * An emulated machine may never credit the pool, in which case this
++	 * loop never terminates and the caller is wedged for the lifetime of
++	 * the guest. See drivers/igloobase/igloo_random.c.
++	 */
++	if (igloo_random_unblocked())
++		return 0;
++
+ 	while (!crng_ready()) {
+ 		int ret;
+ 
+@@ -448,6 +463,23 @@ static ssize_t get_random_bytes_user(struct iov_iter *iter)
+ 	if (unlikely(!iov_iter_count(iter)))
+ 		return 0;
+ 
++	if (igloo_random_deterministic()) {
++		size_t left = iov_iter_count(iter);
++
++		while (left) {
++			size_t want = min(left, sizeof(block));
++
++			igloo_random_fill(block, want);
++			copied = copy_to_iter(block, want, iter);
++			ret += copied;
++			if (copied != want)
++				break;
++			left -= want;
++		}
++		memzero_explicit(block, sizeof(block));
++		return ret ? (ssize_t)ret : -EFAULT;
++	}
++
+ 	/*
+ 	 * Immediately overwrite the ChaCha key at index 4 with random
+ 	 * bytes, in case userspace causes copy_to_iter() below to sleep
+@@ -1400,7 +1432,8 @@ SYSCALL_DEFINE3(getrandom, char __user *, ubuf, size_t, len, unsigned int, flags
+ 	if ((flags & (GRND_INSECURE | GRND_RANDOM)) == (GRND_INSECURE | GRND_RANDOM))
+ 		return -EINVAL;
+ 
+-	if (!crng_ready() && !(flags & GRND_INSECURE)) {
++	if (!crng_ready() && !igloo_random_unblocked() &&
++	    !(flags & GRND_INSECURE)) {
+ 		if (flags & GRND_NONBLOCK)
+ 			return -EAGAIN;
+ 		ret = wait_for_random_bytes();
+@@ -1481,7 +1514,7 @@ static ssize_t random_read_iter(struct kiocb *kiocb, struct iov_iter *iter)
+ {
+ 	int ret;
+ 
+-	if (!crng_ready() &&
++	if (!crng_ready() && !igloo_random_unblocked() &&
+ 	    ((kiocb->ki_flags & (IOCB_NOWAIT | IOCB_NOIO)) ||
+ 	     (kiocb->ki_filp->f_flags & O_NONBLOCK)))
+ 		return -EAGAIN;

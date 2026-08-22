@@ -1,0 +1,246 @@
+From b8bcd08548f4a03aae9a65581a7f13172b21046e Mon Sep 17 00:00:00 2001
+From: Luke Craig <lacraig3@gmail.com>
+Date: Fri, 21 Aug 2026 22:34:58 -0400
+Subject: igloobase: add a settings interface backed by a host query
+
+Built-in kernel code can now ask Penguin for a named setting instead of
+needing a kernel command line argument for every rehosting knob. The
+counterparty is a Penguin pyplugin, which serves hypercalls before the
+guest's first instruction, so this works from arbitrarily early boot --
+unlike anything routed through the igloo_driver module, which only loads
+once userspace is up.
+
+Four outcomes are distinguished so a caller can tell "you configured
+nothing" from "we disagree about what settings exist" from "this host is
+too old to ask": 0, -ENODATA, -ENOENT and -ENODEV respectively. Settings
+are immutable for a run, so answers are memoisable -- except -ENODEV,
+which must not be cached or a caller would be pinned to its default for
+the rest of the boot. igloo_setting_u64_cached() implements that rule in
+one place.
+---
+ drivers/igloobase/Makefile              |   3 +-
+ drivers/igloobase/igloo_settings.c      | 164 ++++++++++++++++++++++++
+ drivers/igloobase/igloobasehypercalls.h |   1 +
+ include/igloo.h                         |  17 +++
+ 4 files changed, 184 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/igloobase/igloo_settings.c
+
+diff --git a/drivers/igloobase/Makefile b/drivers/igloobase/Makefile
+index 1865aad..909ac61 100644
+--- a/drivers/igloobase/Makefile
++++ b/drivers/igloobase/Makefile
+@@ -1,2 +1,3 @@
+ obj-$(CONFIG_IGLOO) += osi_notifier.o syscalls_info_report.o \
+-						igloobase.o igloo_weaksyms.o igloo_args.o
+\ No newline at end of file
++						igloobase.o igloo_weaksyms.o igloo_args.o \
++						igloo_settings.o
+\ No newline at end of file
+diff --git a/drivers/igloobase/igloo_settings.c b/drivers/igloobase/igloo_settings.c
+new file mode 100644
+index 0000000..e221aa9
+--- /dev/null
++++ b/drivers/igloobase/igloo_settings.c
+@@ -0,0 +1,164 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * IGLOO run settings.
++ *
++ * Lets built-in kernel code ask Penguin for a named setting, so a rehosting
++ * knob can live in the project's YAML instead of on the kernel command line.
++ *
++ * The counterparty is a Penguin pyplugin, which is already serving hypercalls
++ * before the guest executes its first instruction. So -- unlike anything
++ * routed through the igloo_driver module, which is only insmod'ed once
++ * userspace is up -- this is usable from arbitrarily early boot, including
++ * early_param and initcall context.
++ *
++ * Contract:
++ *
++ *   0		value written to *out
++ *   -ENODATA	key is valid but unconfigured; use your default. Normal.
++ *   -ENOENT	the host does not recognise the key, i.e. this kernel and the
++ *		plugin disagree about the setting namespace. The host logs it;
++ *		use your default.
++ *   -ENODEV	the host does not implement the settings op at all (an older
++ *		Penguin). Use your default and do NOT cache the answer.
++ *
++ * Settings are immutable for the run, so a resolved answer is good for the
++ * lifetime of the boot. -ENODEV is not a resolved answer: caching it would
++ * pin a caller to its default forever, which is the one mistake that would
++ * quietly defeat this whole mechanism. igloo_setting_u64_cached() implements
++ * that rule once so callers do not each reimplement it.
++ *
++ * Only u64 settings exist: booleans are 0/1 and enums are small integers,
++ * which covers every consumer so far. Add a string variant when something
++ * actually needs one.
++ */
++
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/kernel.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++
++#include "hypercall.h"
++#include "igloo.h"
++#include "igloobasehypercalls.h"
++
++/*
++ * The host writes the resolution into a status word. We pre-seed it with
++ * ABSENT: an unhandled hypercall leaves guest memory untouched, so a status
++ * still reading ABSENT after the call is how we detect a Penguin that predates
++ * the op. Using the hypercall's return register for this instead would not
++ * work -- its value on an unhandled call is architecture-specific.
++ */
++#define IGLOO_SETTING_ABSENT		0xffffffffu
++
++/* Low byte: how the key resolved. Bit 8: whether the answer may be cached. */
++#define IGLOO_SETTING_RESULT(s)		((s) & 0xffu)
++#define IGLOO_SETTING_RESULT_OK		0u
++#define IGLOO_SETTING_RESULT_UNSET	1u
++#define IGLOO_SETTING_RESULT_UNKNOWN	2u
++#define IGLOO_SETTING_CACHEABLE		0x100u
++
++/*
++ * Static reply slots rather than stack ones. The host writes these through the
++ * guest's virtual address space, and a static address in the kernel image is
++ * stable and mapped at every point this can be called from -- including before
++ * a task stack is a sane thing to hand out. Serialised because there is
++ * exactly one slot; contention is irrelevant since each setting is queried
++ * about once per boot.
++ */
++static DEFINE_RAW_SPINLOCK(igloo_setting_lock);
++static u64 igloo_setting_value;
++static u32 igloo_setting_status;
++
++/**
++ * igloo_setting_u64 - ask the host for the value of a named setting
++ * @key: dotted setting name, e.g. "random.mode"
++ * @out: written only when the function returns 0
++ * @cacheable: optional; set to whether the answer may be memoised
++ *
++ * Returns 0, -ENODATA, -ENOENT or -ENODEV as described at the top of this
++ * file, or -EINVAL for a malformed call.
++ */
++int igloo_setting_u64(const char *key, u64 *out, bool *cacheable)
++{
++	unsigned long flags;
++	u32 status;
++	u64 value;
++
++	if (!key || !out)
++		return -EINVAL;
++
++	raw_spin_lock_irqsave(&igloo_setting_lock, flags);
++
++	igloo_setting_value = 0;
++	igloo_setting_status = IGLOO_SETTING_ABSENT;
++
++	/*
++	 * arg1 key, arg2 value slot, arg3 reserved, arg4 status slot.
++	 * igloo_hypercall4() clobbers memory, so the reads below see whatever
++	 * the host wrote while we were stopped inside the hypercall.
++	 */
++	igloo_hypercall4(IGLOO_HYP_GET_SETTING,
++			 (unsigned long)key,
++			 (unsigned long)&igloo_setting_value,
++			 0,
++			 (unsigned long)&igloo_setting_status);
++
++	status = igloo_setting_status;
++	value = igloo_setting_value;
++
++	raw_spin_unlock_irqrestore(&igloo_setting_lock, flags);
++
++	if (status == IGLOO_SETTING_ABSENT)
++		return -ENODEV;
++
++	if (cacheable)
++		*cacheable = !!(status & IGLOO_SETTING_CACHEABLE);
++
++	switch (IGLOO_SETTING_RESULT(status)) {
++	case IGLOO_SETTING_RESULT_OK:
++		*out = value;
++		return 0;
++	case IGLOO_SETTING_RESULT_UNSET:
++		return -ENODATA;
++	default:
++		return -ENOENT;
++	}
++}
++EXPORT_SYMBOL(igloo_setting_u64);
++
++/**
++ * igloo_setting_u64_cached - resolve a setting once, then reuse the answer
++ * @cache: caller-owned storage, zero-initialised
++ * @key: dotted setting name
++ * @def: value to use when the host has nothing to say
++ *
++ * Returns the setting's value, or @def. A host that cannot answer yet
++ * (-ENODEV) is deliberately not memoised, so a later call can still pick up
++ * the real value.
++ */
++u64 igloo_setting_u64_cached(struct igloo_setting_cache *cache,
++			     const char *key, u64 def)
++{
++	bool cacheable = true;
++	u64 value;
++	int rc;
++
++	if (READ_ONCE(cache->resolved))
++		return READ_ONCE(cache->value);
++
++	rc = igloo_setting_u64(key, &value, &cacheable);
++	if (rc == -ENODEV)
++		return def;
++	if (rc)
++		value = def;
++
++	if (cacheable) {
++		WRITE_ONCE(cache->value, value);
++		smp_wmb();
++		WRITE_ONCE(cache->resolved, true);
++	}
++
++	return value;
++}
++EXPORT_SYMBOL(igloo_setting_u64_cached);
+diff --git a/drivers/igloobase/igloobasehypercalls.h b/drivers/igloobase/igloobasehypercalls.h
+index f7fa8b9..96be339 100644
+--- a/drivers/igloobase/igloobasehypercalls.h
++++ b/drivers/igloobase/igloobasehypercalls.h
+@@ -3,4 +3,5 @@
+ 
+ enum igloo_base_hypercalls {
+     IGLOO_HYP_SETUP_SYSCALL = 0x1337,
++    IGLOO_HYP_GET_SETTING   = 0x5337,
+ };
+\ No newline at end of file
+diff --git a/include/igloo.h b/include/igloo.h
+index 1de6832..18765c8 100644
+--- a/include/igloo.h
++++ b/include/igloo.h
+@@ -21,4 +21,21 @@ struct syscall_metadata *igloo_get_syscall_metadata_copy(int nr);
+ int igloo_get_syscall_metadata_count_copy(void);
+ struct syscall_metadata *igloo_get_syscall_metadata_by_index_copy(int index);
+ 
++/*
++ * IGLOO run settings, from drivers/igloobase/igloo_settings.c. Defined so
++ * out-of-tree code (igloo_driver) can #ifdef on the interface being present
++ * rather than failing to link against an older kernel.
++ */
++#define IGLOO_HAVE_SETTINGS 1
++
++/* Caller-owned memo for igloo_setting_u64_cached(); zero-initialised. */
++struct igloo_setting_cache {
++	u64 value;
++	bool resolved;
++};
++
++int igloo_setting_u64(const char *key, u64 *out, bool *cacheable);
++u64 igloo_setting_u64_cached(struct igloo_setting_cache *cache,
++			     const char *key, u64 def);
++
+ #endif /* _LINUX_IGLOO_H */
+\ No newline at end of file

@@ -73,6 +73,15 @@ jobs:
             max-jobs = 8
             cores = 8
 
+      # Cheap behavioural gate on the C the series adds. Runs only in the
+      # 4.10 cell because the sources under test come from patches/core/ and
+      # are byte-identical across versions -- running it twice would test the
+      # same bytes twice. gcc via `nix shell` because the Arc pods do not ship
+      # a compiler; the script itself needs nothing but a host cc.
+      - name: igloobase unit tests
+        if: matrix.version == '4.10'
+        run: nix shell nixpkgs#gcc --command ./tests/run.sh
+
       - name: Fetch the pinned upstream tarball
         id: tarball
         run: |

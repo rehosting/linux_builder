@@ -1,0 +1,179 @@
+From 0afb71b90081842917c0dd206a04852a6a9dd6f2 Mon Sep 17 00:00:00 2001
+From: Luke Craig <lacraig3@gmail.com>
+Date: Fri, 21 Aug 2026 22:37:20 -0400
+Subject: igloobase: add the random.mode policy and a deterministic stream
+
+First consumer of the settings interface, and the shared half of the fix
+for guests having no entropy source. Three modes: off is stock, unblock
+makes entropy waits return immediately, deterministic additionally
+substitutes guest-visible random output with a reproducible keystream.
+
+The policy and the stream live here rather than in drivers/char/random.c
+so the two per-version random.c patches are only call sites -- 4.10 and
+6.13 random.c share almost no structure, and duplicating this logic
+across both would guarantee they drift.
+
+In-kernel randomness is deliberately untouched. Only the paths that hand
+bytes to the guest are substituted: making get_random_uNN() deterministic
+would give every ephemeral port and hash seed a constant value, which
+breaks things that the guest-facing paths do not.
+
+The stream is counter-driven rather than constant so that successive
+reads differ. A guest that generates two nonces and gets the same value
+twice can spin on a uniqueness check, which would trade one hang for
+another.
+---
+ drivers/igloobase/Makefile       |   2 +-
+ drivers/igloobase/igloo_random.c | 113 +++++++++++++++++++++++++++++++
+ include/igloo.h                  |   8 +++
+ 3 files changed, 122 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/igloobase/igloo_random.c
+
+diff --git a/drivers/igloobase/Makefile b/drivers/igloobase/Makefile
+index 909ac61..c1f690c 100644
+--- a/drivers/igloobase/Makefile
++++ b/drivers/igloobase/Makefile
+@@ -1,3 +1,3 @@
+ obj-$(CONFIG_IGLOO) += osi_notifier.o syscalls_info_report.o \
+ 						igloobase.o igloo_weaksyms.o igloo_args.o \
+-						igloo_settings.o
+\ No newline at end of file
++						igloo_settings.o igloo_random.o
+\ No newline at end of file
+diff --git a/drivers/igloobase/igloo_random.c b/drivers/igloobase/igloo_random.c
+new file mode 100644
+index 0000000..332442e
+--- /dev/null
++++ b/drivers/igloobase/igloo_random.c
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * IGLOO randomness policy for rehosting.
++ *
++ * An emulated machine generates almost no interrupt entropy and nothing
++ * credits the pool, so a guest process that calls blocking getrandom() or
++ * reads /dev/random before the CRNG is seeded can block forever. The failure
++ * is silent: the daemon starts, does not crash, stays in the process list, and
++ * simply never binds a socket.
++ *
++ * Modes, from the "random.mode" setting:
++ *
++ *   off (0)		 stock kernel behaviour.
++ *   unblock (1)	 waits for CRNG seeding return immediately. Output is
++ *			 still the kernel's own CRNG, so it varies per run.
++ *   deterministic (2)	 as unblock, and guest-visible random output becomes a
++ *			 fixed keystream, so two runs of the same rehost read
++ *			 identical bytes.
++ *
++ * Cryptographic quality is explicitly a non-goal here: for rehosting,
++ * reproducibility is worth more than unpredictability.
++ *
++ * In-kernel consumers -- get_random_bytes(), the get_random_uNN() family,
++ * ephemeral port selection, hash seeds, stack canaries -- are deliberately
++ * left alone. Only the paths that hand bytes to the guest are substituted.
++ * Fixing the in-kernel ones would give every port and hash the same value,
++ * which breaks things that the guest-visible paths do not.
++ */
++
++#include <linux/atomic.h>
++#include <linux/export.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++#include "igloo.h"
++
++enum {
++	IGLOO_RANDOM_OFF		= 0,
++	IGLOO_RANDOM_UNBLOCK		= 1,
++	IGLOO_RANDOM_DETERMINISTIC	= 2,
++};
++
++static struct igloo_setting_cache igloo_random_mode_cache;
++
++static u64 igloo_random_mode(void)
++{
++	return igloo_setting_u64_cached(&igloo_random_mode_cache, "random.mode",
++					IGLOO_RANDOM_OFF);
++}
++
++/**
++ * igloo_random_unblocked - should waits for entropy be skipped?
++ *
++ * Callers use this in place of, not instead of, a crng_ready() test: the
++ * kernel's own view of readiness is still authoritative for everything else.
++ */
++bool igloo_random_unblocked(void)
++{
++	return igloo_random_mode() >= IGLOO_RANDOM_UNBLOCK;
++}
++EXPORT_SYMBOL(igloo_random_unblocked);
++
++/**
++ * igloo_random_deterministic - should guest-visible output be substituted?
++ */
++bool igloo_random_deterministic(void)
++{
++	return igloo_random_mode() >= IGLOO_RANDOM_DETERMINISTIC;
++}
++EXPORT_SYMBOL(igloo_random_deterministic);
++
++/*
++ * A global counter rather than a per-open or offset-derived one. Successive
++ * reads must differ -- a guest that generates two nonces and gets the same
++ * value twice can spin on a uniqueness retry loop, which would trade one hang
++ * for another -- while a deterministic boot issues the same sequence of reads
++ * every time, so the stream replays identically across runs.
++ */
++static atomic64_t igloo_random_counter;
++
++/* splitmix64: cheap, well-distributed, and trivially reproducible. */
++static u64 igloo_random_mix(u64 x)
++{
++	x += 0x9e3779b97f4a7c15ULL;
++	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++	return x ^ (x >> 31);
++}
++
++/**
++ * igloo_random_fill - fill a kernel buffer with the deterministic stream
++ * @buf: destination
++ * @len: bytes to write
++ *
++ * Callers copy to userspace themselves, using whichever idiom their kernel
++ * version wants (copy_to_user, copy_to_iter), so this stays free of any
++ * user-ABI differences between the trees.
++ */
++void igloo_random_fill(void *buf, size_t len)
++{
++	u8 *p = buf;
++
++	while (len) {
++		u64 v = igloo_random_mix(atomic64_inc_return(&igloo_random_counter));
++		size_t n = min(len, sizeof(v));
++
++		memcpy(p, &v, n);
++		p += n;
++		len -= n;
++	}
++}
++EXPORT_SYMBOL(igloo_random_fill);
+diff --git a/include/igloo.h b/include/igloo.h
+index 18765c8..3924204 100644
+--- a/include/igloo.h
++++ b/include/igloo.h
+@@ -38,4 +38,12 @@ int igloo_setting_u64(const char *key, u64 *out, bool *cacheable);
+ u64 igloo_setting_u64_cached(struct igloo_setting_cache *cache,
+ 			     const char *key, u64 def);
+ 
++/*
++ * IGLOO randomness policy, from drivers/igloobase/igloo_random.c. Call sites
++ * in drivers/char/random.c are guarded by CONFIG_IGLOO.
++ */
++bool igloo_random_unblocked(void);
++bool igloo_random_deterministic(void);
++void igloo_random_fill(void *buf, size_t len);
++
+ #endif /* _LINUX_IGLOO_H */
+\ No newline at end of file
