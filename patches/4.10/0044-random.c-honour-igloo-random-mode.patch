@@ -35,7 +35,7 @@ index 1ef2640..1588a58 100644
  #include <asm/irq_regs.h>
  #include <asm/io.h>
 +#ifdef CONFIG_IGLOO
-+#include <igloo.h>
++#include <igloo_random.h>
 +#else
 +static inline bool igloo_random_unblocked(void) { return false; }
 +static inline bool igloo_random_deterministic(void) { return false; }
