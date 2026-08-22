@@ -76,11 +76,15 @@ jobs:
       # Cheap behavioural gate on the C the series adds. Runs only in the
       # 4.10 cell because the sources under test come from patches/core/ and
       # are byte-identical across versions -- running it twice would test the
-      # same bytes twice. gcc via `nix shell` because the Arc pods do not ship
-      # a compiler; the script itself needs nothing but a host cc.
+      # same bytes twice.
+      #
+      # Via `nix develop` rather than `nix shell nixpkgs#gcc`: the devShell's cc
+      # comes from the flake's *pinned* nixpkgs, whereas `nixpkgs#` resolves
+      # through the machine's flake registry and would drift. The script itself
+      # needs nothing but a host cc, so it also runs bare for developers.
       - name: igloobase unit tests
         if: matrix.version == '4.10'
-        run: nix shell nixpkgs#gcc --command ./tests/run.sh
+        run: nix develop -c ./tests/run.sh
 
       - name: Fetch the pinned upstream tarball
         id: tarball
