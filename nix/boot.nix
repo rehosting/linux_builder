@@ -114,8 +114,14 @@ let
         -append "console=${spec.console} panic=1" \
         < /dev/null > boot.log 2>&1 || true
 
+      # `tr -d '\r'`, not a bare `cat`: a serial console ends its lines CRLF,
+      # and nix's build-log display treats the CR as the line break and keeps
+      # the empty remainder -- so a bare `cat` of an 18 KB boot renders as ~266
+      # blank lines. That silently destroys this diagnostic exactly when it is
+      # needed, since it is the only evidence a FAIL below can be read from.
+      # (The assertions grep the file itself, so they were never affected.)
       echo "--- captured $(wc -c < boot.log) bytes ---"
-      cat boot.log
+      tr -d '\r' < boot.log
 
       # Two assertions, in increasing strength.
       #
@@ -143,7 +149,29 @@ let
         exit 1
       fi
 
-      echo "ok ${version}/${target}" > $out
+      # Assertion 2 can be satisfied two very different ways, and conflating
+      # them overstates what a green cell proves. Record which one happened.
+      #
+      # Reaching the root-fs stage is the strong outcome: everything from
+      # initcalls to VFS ran. But a kernel that OOPSES in an initcall also
+      # matches, via the "Attempted to kill init" panic that follows -- so it
+      # scores the same as a clean run while having executed far less.
+      #
+      # That is not hypothetical: all four arm/arm64 cells land here, because
+      # igloo_base_init -> syscalls_info_report issues an IGLOO hypercall and
+      # vanilla qemu has no such instruction, so it traps as "Oops - undefined
+      # instruction" (added by 00NN-igloobase-add-driver.patch; on mips/x86/ppc/
+      # riscv/loongarch the same hypercall is ignored rather than trapping,
+      # which is why only arm is affected). Under penguin's PANDA-QEMU fork the
+      # instruction is implemented and these boot on. Failing the cell here
+      # would therefore be wrong -- the kernel is fine, the emulator is not the
+      # one it targets -- but silently calling it equivalent is also wrong.
+      if grep -Eq "VFS: Cannot open root|VFS: Unable to mount root|No filesystem could mount root|Requested init" boot.log; then
+        echo "ok ${version}/${target} (reached the root-fs stage)" > $out
+      else
+        echo "ok ${version}/${target} (WEAK: died before the root-fs stage; \
+hypercall-using initcalls cannot run under vanilla qemu)" > $out
+      fi
     '';
 
 in
