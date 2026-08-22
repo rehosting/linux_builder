@@ -31,3 +31,6 @@ core/igloo.h-drop-declarations-for-forward-declarations.patch
 core/update-hypercall.h.patch
 6.13/0036-igloo-move-into-procfs.patch
 6.13/0037-igloo-move-into-signal-handler.patch
+core/add-igloo-settings.patch
+core/add-igloo-random.patch
+6.13/0042-random.c-honour-igloo-random-mode.patch

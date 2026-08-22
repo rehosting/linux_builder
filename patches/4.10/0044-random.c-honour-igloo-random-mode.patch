@@ -1,0 +1,134 @@
+From 0b2ca3d1a6eed401222f1a59d0fedb634a4ba8de Mon Sep 17 00:00:00 2001
+From: Luke Craig <lacraig3@gmail.com>
+Date: Fri, 21 Aug 2026 22:40:20 -0400
+Subject: random.c: honour the IGLOO random.mode setting
+
+The 4.10 counterpart of the 6.13 change. Same policy, more call sites,
+because this kernel has three independent output paths where 6.13 has
+one.
+
+crng_wait_ready() covers getrandom() without GRND_RANDOM; its
+!crng_ready() caller is patched too so GRND_NONBLOCK does not
+short-circuit to -EAGAIN instead. _random_read() serves /dev/random and
+getrandom(GRND_RANDOM) from the blocking pool, which is never credited
+under emulation, so the wait at the bottom of its loop never ends --
+returning from the CRNG instead is exactly the semantics Linux itself
+adopted in 5.18. urandom_read() covers /dev/urandom.
+
+In-kernel randomness is untouched: get_random_bytes() calls
+extract_crng() directly, and get_random_int()/get_random_long() are a
+separate MD5-based mechanism, so ephemeral ports, hash seeds and stack
+canaries keep real values.
+
+proc_do_entropy() reports a full pool while unblocked, for firmware that
+polls entropy_avail before deciding to read.
+---
+ drivers/char/random.c | 53 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/char/random.c b/drivers/char/random.c
+index 1ef2640..1588a58 100644
+--- a/drivers/char/random.c
++++ b/drivers/char/random.c
+@@ -269,6 +269,13 @@
+ #include <asm/irq.h>
+ #include <asm/irq_regs.h>
+ #include <asm/io.h>
++#ifdef CONFIG_IGLOO
++#include <igloo.h>
++#else
++static inline bool igloo_random_unblocked(void) { return false; }
++static inline bool igloo_random_deterministic(void) { return false; }
++static inline void igloo_random_fill(void *buf, size_t len) { }
++#endif
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/random.h>
+@@ -864,6 +871,13 @@ static inline void maybe_reseed_primary_crng(void)
+ 
+ static inline void crng_wait_ready(void)
+ {
++	/*
++	 * An emulated machine may never seed the CRNG, so this wait can last
++	 * for the lifetime of the guest. See drivers/igloobase/igloo_random.c.
++	 */
++	if (igloo_random_unblocked())
++		return;
++
+ 	wait_event_interruptible(crng_init_wait, crng_ready());
+ }
+ 
+@@ -1698,6 +1712,28 @@ void rand_initialize_disk(struct gendisk *disk)
+ }
+ #endif
+ 
++static ssize_t igloo_random_read_user(char __user *buf, size_t nbytes)
++{
++	u8 block[64];
++	size_t done = 0;
++	ssize_t ret;
++
++	while (done < nbytes) {
++		size_t want = min(nbytes - done, sizeof(block));
++
++		igloo_random_fill(block, want);
++		if (copy_to_user(buf + done, block, want)) {
++			ret = done ? (ssize_t)done : -EFAULT;
++			goto out;
++		}
++		done += want;
++	}
++	ret = done;
++out:
++	memzero_explicit(block, sizeof(block));
++	return ret;
++}
++
+ static ssize_t
+ _random_read(int nonblock, char __user *buf, size_t nbytes)
+ {
+@@ -1706,6 +1742,16 @@ _random_read(int nonblock, char __user *buf, size_t nbytes)
+ 	if (nbytes == 0)
+ 		return 0;
+ 
++	/*
++	 * The blocking pool is never credited under emulation, so the wait at
++	 * the bottom of the loop below never ends. Serve /dev/random from the
++	 * CRNG instead -- the semantics Linux itself adopted in 5.18.
++	 */
++	if (igloo_random_deterministic())
++		return igloo_random_read_user(buf, nbytes);
++	if (igloo_random_unblocked())
++		return extract_crng_user(buf, nbytes);
++
+ 	nbytes = min_t(size_t, nbytes, SEC_XFER_SIZE);
+ 	while (1) {
+ 		n = extract_entropy_user(&blocking_pool, buf, nbytes);
+@@ -1751,6 +1797,9 @@ urandom_read(struct file *file, char __user *buf, size_t nbytes, loff_t *ppos)
+ 		crng_init_cnt = 0;
+ 		spin_unlock_irqrestore(&primary_crng.lock, flags);
+ 	}
++	if (igloo_random_deterministic())
++		return igloo_random_read_user(buf, nbytes);
++
+ 	nbytes = min_t(size_t, nbytes, INT_MAX >> (ENTROPY_SHIFT + 3));
+ 	ret = extract_crng_user(buf, nbytes);
+ 	trace_urandom_read(8 * nbytes, 0, ENTROPY_BITS(&input_pool));
+@@ -1889,7 +1938,7 @@ SYSCALL_DEFINE3(getrandom, char __user *, buf, size_t, count,
+ 	if (flags & GRND_RANDOM)
+ 		return _random_read(flags & GRND_NONBLOCK, buf, count);
+ 
+-	if (!crng_ready()) {
++	if (!crng_ready() && !igloo_random_unblocked()) {
+ 		if (flags & GRND_NONBLOCK)
+ 			return -EAGAIN;
+ 		crng_wait_ready();
+@@ -1960,6 +2009,8 @@ static int proc_do_entropy(struct ctl_table *table, int write,
+ 	int entropy_count;
+ 
+ 	entropy_count = *(int *)table->data >> ENTROPY_SHIFT;
++	if (igloo_random_unblocked())
++		entropy_count = INPUT_POOL_WORDS * 32;
+ 
+ 	fake_table.data = &entropy_count;
+ 	fake_table.maxlen = sizeof(entropy_count);
