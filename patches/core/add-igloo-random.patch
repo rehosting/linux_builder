@@ -168,12 +168,40 @@ index 18765c8..3924204 100644
  			     const char *key, u64 def);
  
 +/*
-+ * IGLOO randomness policy, from drivers/igloobase/igloo_random.c. Call sites
-+ * in drivers/char/random.c are guarded by CONFIG_IGLOO.
++ * IGLOO randomness policy, from drivers/igloobase/igloo_random.c. Declared in
++ * its own header so drivers/char/random.c can see it without also pulling in
++ * this file's utsname/socket/binfmts includes; why that matters is written
++ * down in include/igloo_random.h.
 + */
++#include <igloo_random.h>
++
+ #endif /* _LINUX_IGLOO_H */
+\ No newline at end of file
+diff --git a/include/igloo_random.h b/include/igloo_random.h
+new file mode 100644
+index 0000000..382803a
+--- /dev/null
++++ b/include/igloo_random.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * IGLOO randomness policy: see drivers/igloobase/igloo_random.c.
++ *
++ * Deliberately narrow, and deliberately NOT part of <igloo.h>.
++ * drivers/char/random.c needs exactly these three declarations, but igloo.h
++ * pulls in utsname/socket/binfmts, and completing those types inside random.c's
++ * translation unit was enough to change the genksyms CRC of
++ * add_disk_randomness -- an exported symbol this series does not touch, whose
++ * every out-of-tree consumer would then need a rebuild for nothing.
++ * Keep the includes here down to types.h.
++ */
++#ifndef _LINUX_IGLOO_RANDOM_H
++#define _LINUX_IGLOO_RANDOM_H
++
++#include <linux/types.h>
++
 +bool igloo_random_unblocked(void);
 +bool igloo_random_deterministic(void);
 +void igloo_random_fill(void *buf, size_t len);
 +
- #endif /* _LINUX_IGLOO_H */
-\ No newline at end of file
++#endif /* _LINUX_IGLOO_RANDOM_H */
