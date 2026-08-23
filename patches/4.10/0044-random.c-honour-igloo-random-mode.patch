@@ -15,19 +15,31 @@ under emulation, so the wait at the bottom of its loop never ends --
 returning from the CRNG instead is exactly the semantics Linux itself
 adopted in 5.18. urandom_read() covers /dev/urandom.
 
+random_poll() has to be patched as well, and is easy to miss: it derives
+its mask from the input pool directly rather than from anything
+proc_do_entropy() reports, so unblocking every read path above still
+leaves poll(), select() and epoll_wait() waiting. And because the only
+thing that wakes a waiter here is entropy actually being credited, a
+daemon that checks for readability before reading wedges permanently
+rather than slowly -- measured at 10s+ with no wakeup on armel/4.10
+before this hunk existed.
+
 In-kernel randomness is untouched: get_random_bytes() calls
 extract_crng() directly, and get_random_int()/get_random_long() are a
 separate MD5-based mechanism, so ephemeral ports, hash seeds and stack
 canaries keep real values.
 
 proc_do_entropy() reports a full pool while unblocked, for firmware that
-polls entropy_avail before deciding to read.
+polls entropy_avail before deciding to read, and RNDGETENTCNT is given
+the same answer -- the two are different interfaces onto one pool, and
+having entropy_avail read full while the ioctl read zero is its own
+trap for anything that loops on the ioctl waiting for a threshold.
 ---
- drivers/char/random.c | 53 ++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 52 insertions(+), 1 deletion(-)
+ drivers/char/random.c |   71 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 69 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/char/random.c b/drivers/char/random.c
-index 1ef2640..3c431dc 100644
+index 1ef26403..09c47128 100644
 --- a/drivers/char/random.c
 +++ b/drivers/char/random.c
 @@ -269,6 +269,13 @@
@@ -130,7 +142,23 @@ index 1ef2640..3c431dc 100644
  		mask |= POLLIN | POLLRDNORM;
  	if (ENTROPY_BITS(&input_pool) < random_write_wakeup_bits)
  		mask |= POLLOUT | POLLWRNORM;
-@@ -1889,7 +1945,7 @@ SYSCALL_DEFINE3(getrandom, char __user *, buf, size_t, count,
+@@ -1816,6 +1872,15 @@ static long random_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+ 	case RNDGETENTCNT:
+ 		/* inherently racy, no point locking */
+ 		ent_count = ENTROPY_BITS(&input_pool);
++		/*
++		 * Kept in step with proc_do_entropy() below: the two report the
++		 * same pool through different interfaces, so leaving this one
++		 * alone would have entropy_avail read full while this ioctl
++		 * read zero. A guest that loops on it waiting for a threshold
++		 * spins for the lifetime of the machine (penguin#918).
++		 */
++		if (igloo_random_unblocked())
++			ent_count = INPUT_POOL_WORDS * 32;
+ 		if (put_user(ent_count, p))
+ 			return -EFAULT;
+ 		return 0;
+@@ -1889,7 +1954,7 @@ SYSCALL_DEFINE3(getrandom, char __user *, buf, size_t, count,
  	if (flags & GRND_RANDOM)
  		return _random_read(flags & GRND_NONBLOCK, buf, count);
  
@@ -139,7 +167,7 @@ index 1ef2640..3c431dc 100644
  		if (flags & GRND_NONBLOCK)
  			return -EAGAIN;
  		crng_wait_ready();
-@@ -1960,6 +2016,8 @@ static int proc_do_entropy(struct ctl_table *table, int write,
+@@ -1960,6 +2025,8 @@ static int proc_do_entropy(struct ctl_table *table, int write,
  	int entropy_count;
  
  	entropy_count = *(int *)table->data >> ENTROPY_SHIFT;

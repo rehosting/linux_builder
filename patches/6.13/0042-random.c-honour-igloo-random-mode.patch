@@ -3,8 +3,8 @@ From: Luke Craig <lacraig3@gmail.com>
 Date: Fri, 21 Aug 2026 22:39:26 -0400
 Subject: random.c: honour the IGLOO random.mode setting
 
-Wire drivers/char/random.c up to the policy in igloo_random.c. Five call
-sites, no new logic here.
+Wire drivers/char/random.c up to the policy in igloo_random.c. Eight
+call sites; the only new code is one sysctl handler, explained below.
 
 wait_for_random_bytes() is the important one: under emulation the pool
 may never be credited, so its loop never terminates and the caller is
@@ -14,19 +14,34 @@ getrandom(), /dev/random reads and in-kernel waiters. The two
 fixed, a caller passing GRND_NONBLOCK or O_NONBLOCK would otherwise
 still spin on -EAGAIN forever.
 
+random_poll() is the readiness counterpart. This tree gates it on
+crng_ready(), which is satisfied unaided here -- but that is a property
+of 6.13 seeding itself, not of the policy, so an unseeded 6.13 (the case
+`unblock` exists for) would still wedge a daemon that waits for
+readability before reading. Patched for the same reason as 4.10, where
+it is reachable and was measured wedging.
+
 get_random_bytes_user() is the sole path that hands random bytes to
 userspace on this kernel -- urandom_read_iter(), random_read_iter() and
 the getrandom() syscall all funnel through it -- so substituting the
 deterministic stream there covers every guest-visible source without
 touching in-kernel randomness.
 
+The two entropy-count reporting interfaces need the same treatment as on
+4.10, for firmware that checks how much entropy exists before deciding
+whether to read. RNDGETENTCNT is a one-line hook. entropy_avail is not:
+upstream reads input_pool.init_bits through a plain proc_dointvec, so
+there is no handler to hook and this patch adds the proc_do_entropy()
+that 4.10 already has. Without it the same firmware polling the same
+file gets opposite answers on the two kernels.
+
 Stubs for CONFIG_IGLOO=n keep the call sites free of #ifdef.
 ---
- drivers/char/random.c | 37 +++++++++++++++++++++++++++++++++++--
- 1 file changed, 35 insertions(+), 2 deletions(-)
+ drivers/char/random.c |   81 ++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 76 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/char/random.c b/drivers/char/random.c
-index 23ee76b..973a32d 100644
+index 23ee76bbb..e65d007ec 100644
 --- a/drivers/char/random.c
 +++ b/drivers/char/random.c
 @@ -66,6 +66,13 @@
@@ -116,3 +131,60 @@ index 23ee76b..973a32d 100644
  	    ((kiocb->ki_flags & (IOCB_NOWAIT | IOCB_NOIO)) ||
  	     (kiocb->ki_filp->f_flags & O_NONBLOCK)))
  		return -EAGAIN;
+@@ -1500,7 +1539,16 @@ static long random_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+ 	switch (cmd) {
+ 	case RNDGETENTCNT:
+ 		/* Inherently racy, no point locking. */
+-		if (put_user(input_pool.init_bits, p))
++		ent_count = input_pool.init_bits;
++		/*
++		 * Kept in step with proc_do_entropy() below, which reports the
++		 * same pool through /proc. Nothing credits it under emulation,
++		 * so a guest that loops on this ioctl waiting for a threshold
++		 * spins for the lifetime of the machine (penguin#918).
++		 */
++		if (igloo_random_unblocked())
++			ent_count = POOL_BITS;
++		if (put_user(ent_count, p))
+ 			return -EFAULT;
+ 		return 0;
+ 	case RNDADDTOENTCNT:
+@@ -1665,6 +1713,29 @@ static int proc_do_rointvec(const struct ctl_table *table, int write, void *buf,
+ 	return write ? 0 : proc_dointvec(table, 0, buf, lenp, ppos);
+ }
+ 
++/*
++ * entropy_avail. Upstream reads input_pool.init_bits through a plain
++ * proc_dointvec, so unlike 4.10 there is no existing handler to hook -- but
++ * firmware that polls this file before deciding whether to read needs the same
++ * answer on both kernels, and on a machine that never credits the pool the
++ * honest answer keeps it waiting forever. Report a full pool while unblocked,
++ * without touching the real counter (see drivers/igloobase/igloo_random.c).
++ */
++static int proc_do_entropy(const struct ctl_table *table, int write, void *buf,
++			   size_t *lenp, loff_t *ppos)
++{
++	int entropy_count = *(int *)table->data;
++	struct ctl_table fake_table = {
++		.data = &entropy_count,
++		.maxlen = sizeof(entropy_count),
++	};
++
++	if (igloo_random_unblocked())
++		entropy_count = POOL_BITS;
++
++	return proc_dointvec(&fake_table, write, buf, lenp, ppos);
++}
++
+ static struct ctl_table random_table[] = {
+ 	{
+ 		.procname	= "poolsize",
+@@ -1678,7 +1749,7 @@ static struct ctl_table random_table[] = {
+ 		.data		= &input_pool.init_bits,
+ 		.maxlen		= sizeof(int),
+ 		.mode		= 0444,
+-		.proc_handler	= proc_dointvec,
++		.proc_handler	= proc_do_entropy,
+ 	},
+ 	{
+ 		.procname	= "write_wakeup_threshold",
