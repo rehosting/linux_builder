@@ -26,7 +26,7 @@ Stubs for CONFIG_IGLOO=n keep the call sites free of #ifdef.
  1 file changed, 35 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/char/random.c b/drivers/char/random.c
-index 23ee76b..1099783 100644
+index 23ee76b..973a32d 100644
 --- a/drivers/char/random.c
 +++ b/drivers/char/random.c
 @@ -66,6 +66,13 @@
@@ -92,7 +92,22 @@ index 23ee76b..1099783 100644
  		if (flags & GRND_NONBLOCK)
  			return -EAGAIN;
  		ret = wait_for_random_bytes();
-@@ -1481,7 +1514,7 @@ static ssize_t random_read_iter(struct kiocb *kiocb, struct iov_iter *iter)
+@@ -1417,7 +1450,13 @@ SYSCALL_DEFINE3(getrandom, char __user *, ubuf, size_t, len, unsigned int, flags
+ static __poll_t random_poll(struct file *file, poll_table *wait)
+ {
+ 	poll_wait(file, &crng_init_wait, wait);
+-	return crng_ready() ? EPOLLIN | EPOLLRDNORM : EPOLLOUT | EPOLLWRNORM;
++	/*
++	 * Also unblock the poll path: a daemon that waits for readability
++	 * before reading would otherwise still wedge on a kernel whose CRNG
++	 * never seeds, even with the read paths unblocked (penguin#918).
++	 */
++	return (igloo_random_unblocked() || crng_ready()) ?
++		EPOLLIN | EPOLLRDNORM : EPOLLOUT | EPOLLWRNORM;
+ }
+ 
+ static ssize_t write_pool_user(struct iov_iter *iter)
+@@ -1481,7 +1520,7 @@ static ssize_t random_read_iter(struct kiocb *kiocb, struct iov_iter *iter)
  {
  	int ret;
  
