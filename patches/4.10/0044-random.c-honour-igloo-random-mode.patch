@@ -27,7 +27,7 @@ polls entropy_avail before deciding to read.
  1 file changed, 52 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/char/random.c b/drivers/char/random.c
-index 1ef2640..1588a58 100644
+index 1ef2640..3c431dc 100644
 --- a/drivers/char/random.c
 +++ b/drivers/char/random.c
 @@ -269,6 +269,13 @@
@@ -114,7 +114,23 @@ index 1ef2640..1588a58 100644
  	nbytes = min_t(size_t, nbytes, INT_MAX >> (ENTROPY_SHIFT + 3));
  	ret = extract_crng_user(buf, nbytes);
  	trace_urandom_read(8 * nbytes, 0, ENTROPY_BITS(&input_pool));
-@@ -1889,7 +1938,7 @@ SYSCALL_DEFINE3(getrandom, char __user *, buf, size_t, count,
+@@ -1765,7 +1814,14 @@ random_poll(struct file *file, poll_table * wait)
+ 	poll_wait(file, &random_read_wait, wait);
+ 	poll_wait(file, &random_write_wait, wait);
+ 	mask = 0;
+-	if (ENTROPY_BITS(&input_pool) >= random_read_wakeup_bits)
++	/*
++	 * A daemon that polls before reading wedges just as hard as one that
++	 * reads directly, and this mask is computed from the input pool rather
++	 * than from anything proc_do_entropy reports -- so unblocking the read
++	 * paths alone leaves poll() waiting forever (penguin#918).
++	 */
++	if (igloo_random_unblocked() ||
++	    ENTROPY_BITS(&input_pool) >= random_read_wakeup_bits)
+ 		mask |= POLLIN | POLLRDNORM;
+ 	if (ENTROPY_BITS(&input_pool) < random_write_wakeup_bits)
+ 		mask |= POLLOUT | POLLWRNORM;
+@@ -1889,7 +1945,7 @@ SYSCALL_DEFINE3(getrandom, char __user *, buf, size_t, count,
  	if (flags & GRND_RANDOM)
  		return _random_read(flags & GRND_NONBLOCK, buf, count);
  
@@ -123,7 +139,7 @@ index 1ef2640..1588a58 100644
  		if (flags & GRND_NONBLOCK)
  			return -EAGAIN;
  		crng_wait_ready();
-@@ -1960,6 +2009,8 @@ static int proc_do_entropy(struct ctl_table *table, int write,
+@@ -1960,6 +2016,8 @@ static int proc_do_entropy(struct ctl_table *table, int write,
  	int entropy_count;
  
  	entropy_count = *(int *)table->data >> ENTROPY_SHIFT;
