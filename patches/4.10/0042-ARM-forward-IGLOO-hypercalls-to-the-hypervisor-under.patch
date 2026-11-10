@@ -1,0 +1,136 @@
+From f519edf47ae93ecf5ae3c515be640e2b95bd1fd9 Mon Sep 17 00:00:00 2001
+From: Jacques Becker <jacques.becker20@gmail.com>
+Date: Tue, 10 Nov 2026 16:13:35 -0500
+Subject: [PATCH] ARM: forward IGLOO hypercalls to the hypervisor under KVM
+
+The 32-bit IGLOO hypercall, "mcr p7, 0, r0, c0, c0, 0", is intercepted by
+QEMU's TCG, but on hardware cp7 doesn't exist: under KVM (an AArch32
+guest on an arm64 host) it UNDEFs straight to the guest kernel and never
+reaches QEMU, so the first hypercall at boot oopses and userspace
+hypercalls get SIGILL.
+
+Catch it in do_undefinstr (from SVC and user mode, ARM and Thumb) and
+re-issue it as an SMCCC HVC (function ID 0x83001337, the SMC32 fast call
+counterpart of the arm64 kernel's 0xc3001337), which penguin's QEMU asks
+KVM to forward to userspace. r0 carries the function ID and the original
+r0 moves to r6; r1-r5 and r7 (the number) are passed as the caller left
+them and copied back afterwards, so QEMU-side handlers that write those
+registers behave as they do under TCG. The result is returned in r0.
+
+Handlers reach the caller's buffers through the guest's page tables,
+which honour the DACR, and with CONFIG_CPU_SW_DOMAIN_PAN the kernel runs
+with the user domain set to no access: QEMU's reads of a userspace
+buffer failed. Turn user access on across the call, as the uaccess
+routines do.
+
+This is only done when the kernel was not entered in HYP mode, as is the
+case for any KVM guest; otherwise the instruction UNDEFs as before. Under
+TCG the instruction never traps, so this path is not taken.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm/kernel/traps.c | 77 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 77 insertions(+)
+
+diff --git a/arch/arm/kernel/traps.c b/arch/arm/kernel/traps.c
+index 9688ec0c..d9f9b99d 100644
+--- a/arch/arm/kernel/traps.c
++++ b/arch/arm/kernel/traps.c
+@@ -37,6 +37,8 @@
+ #include <asm/tls.h>
+ #include <asm/system_misc.h>
+ #include <asm/opcodes.h>
++#include <asm/opcodes-virt.h>
++#include <asm/virt.h>
+ 
+ 
+ static const char *handler[]= {
+@@ -423,6 +425,78 @@ static int call_undef_hook(struct pt_regs *regs, unsigned int instr)
+ 	return fn ? fn(regs, instr) : 1;
+ }
+ 
++#ifdef CONFIG_IGLOO
++/*
++ * The 32-bit IGLOO hypercall is "mcr p7, 0, r0, c0, c0, 0" (r7 = number,
++ * r0-r3 = arguments, result in r0; see include/hypercall.h). QEMU's TCG
++ * intercepts it, but on hardware there is no cp7 and it UNDEFs to us, as it
++ * does for a guest under KVM on an arm64 host. Re-issue it as an SMCCC call,
++ * which penguin's QEMU asks KVM to forward to it. r0 must hold the function
++ * ID, so the original r0 moves to r6; r1-r5 and the number (in r7) are passed
++ * as the caller left them. r0 comes back as the result, and r1-r5 and r7 are
++ * copied back too, since QEMU-side handlers may write them, as they can under
++ * TCG.
++ *
++ * Handlers read and write the caller's buffers through the guest's page
++ * tables, which honour the DACR: with CONFIG_CPU_SW_DOMAIN_PAN the kernel
++ * runs with user access off, so turn it on across the call, as the uaccess
++ * routines do.
++ *
++ * 4.10 has no SMCCC conduit discovery; HVC reaches a hypervisor whenever the
++ * kernel was not entered in HYP mode, as with any KVM guest. Under TCG the
++ * instruction never traps, so this path is not taken.
++ */
++/* mcr p7, 0, r0, c0, c0, 0: A32 (cond AL) and T32 share this encoding */
++#define IGLOO_HYPERCALL_INSN	0xee000710
++#define IGLOO_SMCCC_HYPERCALL	0x83001337	/* SMC32 fast call, OEM range */
++
++static void igloo_forward_hypercall(struct pt_regs *regs)
++{
++	register unsigned long r0 asm("r0") = IGLOO_SMCCC_HYPERCALL;
++	register unsigned long r1 asm("r1") = regs->ARM_r1;
++	register unsigned long r2 asm("r2") = regs->ARM_r2;
++	register unsigned long r3 asm("r3") = regs->ARM_r3;
++	register unsigned long r4 asm("r4") = regs->ARM_r4;
++	register unsigned long r5 asm("r5") = regs->ARM_r5;
++	register unsigned long r6 asm("r6") = regs->ARM_r0;
++	register unsigned long r7 asm("r7") = regs->ARM_r7;
++
++	/* Handlers can write any GPR; keep the compiler out of the rest. */
++	asm volatile(__HVC(0)
++		     : "+r" (r0), "+r" (r1), "+r" (r2), "+r" (r3),
++		       "+r" (r4), "+r" (r5), "+r" (r6), "+r" (r7)
++		     :
++		     : "r12", "cc", "memory");
++
++	regs->ARM_r0 = r0;
++	regs->ARM_r1 = r1;
++	regs->ARM_r2 = r2;
++	regs->ARM_r3 = r3;
++	regs->ARM_r4 = r4;
++	regs->ARM_r5 = r5;
++	regs->ARM_r7 = r7;
++}
++
++static bool try_forward_igloo_hypercall(struct pt_regs *regs, u32 instr)
++{
++	unsigned int ua_flags;
++
++	if (instr != IGLOO_HYPERCALL_INSN || is_hyp_mode_available())
++		return false;
++
++	ua_flags = uaccess_save_and_enable();
++	igloo_forward_hypercall(regs);
++	uaccess_restore(ua_flags);
++	regs->ARM_pc += 4;
++	return true;
++}
++#else
++static bool try_forward_igloo_hypercall(struct pt_regs *regs, u32 instr)
++{
++	return false;
++}
++#endif
++
+ asmlinkage void __exception do_undefinstr(struct pt_regs *regs)
+ {
+ 	unsigned int instr;
+@@ -460,6 +534,9 @@ asmlinkage void __exception do_undefinstr(struct pt_regs *regs)
+ 		instr = __mem_to_opcode_arm(instr);
+ 	}
+ 
++	if (try_forward_igloo_hypercall(regs, instr))
++		return;
++
+ 	if (call_undef_hook(regs, instr) == 0)
+ 		return;
+ 

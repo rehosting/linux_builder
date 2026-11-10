@@ -1,0 +1,173 @@
+From 717d1fad78f78baa791aad63a0f664f2abb99a41 Mon Sep 17 00:00:00 2001
+From: Jacques Becker <jacques.becker20@gmail.com>
+Date: Tue, 10 Nov 2026 16:13:35 -0500
+Subject: [PATCH 41/42] ARM: decompressor: clean the images it writes by VA,
+ not by set/way
+
+Under KVM on an arm64 host (qemu-system-aarch64 -cpu host,aarch64=off),
+a zImage that has to move itself out of the way before decompressing --
+as at QEMU's load address, 0x10000 into RAM, which the inflated kernel
+overlaps -- boots into a kernel that cannot see its own boot-time
+patching: the phys-to-virt stubs keep their placeholder (__pa(PAGE_OFFSET)
+comes out as PAGE_OFFSET + 0x81000000, so "Ignoring memory range" drops
+the first 16 MiB of RAM) and __pv_offset reads 0. The kernel then hangs
+early in paging_init, in a recursive abort before the vector page is
+mapped. Loaded where it doesn't need to move, or booted uncompressed,
+the same kernel runs. TCG runs it either way.
+
+The decompressor cleans what it wrote with set/way operations. Those only
+reach the local CPU's caches, and a hypervisor can only emulate them:
+KVM cleans and invalidates the whole guest at the first one, then ignores
+them until the guest next toggles its caches. After the relocation's
+flush, the one after decompression is therefore ignored.
+
+Backport the by-VA scheme Linux v5.7 adopted for v7 cores (Ard
+Biesheuvel, "ARM: decompressor: prepare cache_clean_flush for doing by-VA
+maintenance" and "ARM: decompressor: switch to by-VA cache maintenance
+for v7 cores"): cache_clean_flush takes the range to clean in r0/r1,
+which is the relocated zImage after the self-move and the inflated kernel
+after decompression, and the v7 routine cleans and invalidates it to the
+PoC line by line. cache_off no longer flushes, since both of its callers
+just ran cache_clean_flush. The EFI stub entry, which no IGLOO kernel
+builds and which doesn't know the extent of what the stub copied, passes
+no range and keeps the set/way flush.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm/boot/compressed/head.S | 63 +++++++++++++++++++++++++++++++--
+ 1 file changed, 60 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/compressed/head.S b/arch/arm/boot/compressed/head.S
+index fc6d5415..68bf1634 100644
+--- a/arch/arm/boot/compressed/head.S
++++ b/arch/arm/boot/compressed/head.S
+@@ -114,6 +114,25 @@
+ #endif
+ 		.endm
+ 
++		/*
++		 * The kernel build system appends the size of the
++		 * decompressed kernel at the end of the compressed data
++		 * in little-endian form.
++		 */
++		.macro	get_inflated_image_size, res:req, tmp1:req, tmp2:req
++		adr	\res, .Linflated_image_size_offset
++		ldr	\tmp1, [\res]
++		add	\tmp1, \tmp1, \res	@ address of inflated image size
++
++		ldrb	\res, [\tmp1]		@ get_unaligned_le32
++		ldrb	\tmp2, [\tmp1, #1]
++		orr	\res, \res, \tmp2, lsl #8
++		ldrb	\tmp2, [\tmp1, #2]
++		ldrb	\tmp1, [\tmp1, #3]
++		orr	\res, \res, \tmp2, lsl #16
++		orr	\res, \res, \tmp1, lsl #24
++		.endm
++
+ 		.section ".start", #alloc, #execinstr
+ /*
+  * sort out different calling conventions
+@@ -443,6 +462,8 @@ dtb_check_done:
+ 		/* Preserve offset to relocated code. */
+ 		sub	r6, r9, r6
+ 
++		mov	r0, r9			@ start of relocated zImage
++		add	r1, sp, r6		@ end of relocated zImage
+ #ifndef CONFIG_ZBOOT_ROM
+ 		/* cache_clean_flush may use the stack, so relocate it */
+ 		add	sp, sp, r6
+@@ -544,6 +565,11 @@ not_relocated:	mov	r0, #0
+ 		add	r2, sp, #0x10000	@ 64k max
+ 		mov	r3, r7
+ 		bl	decompress_kernel
++
++		get_inflated_image_size	r1, r2, r3
++
++		mov	r0, r4			@ start of inflated image
++		add	r1, r1, r0		@ end of inflated image
+ 		bl	cache_clean_flush
+ 		bl	cache_off
+ 		mov	r1, r7			@ restore architecture number
+@@ -583,6 +609,9 @@ LC0:		.word	LC0			@ r1
+ 		.word	_end - restart + 16384 + 1024*1024
+ 		.size	LC0, . - LC0
+ 
++.Linflated_image_size_offset:
++		.long	(input_data_end - 4) - .
++
+ #ifdef CONFIG_ARCH_RPC
+ 		.globl	params
+ params:		ldr	r0, =0x10000100		@ params_phys for RPC
+@@ -1082,8 +1111,6 @@ __armv7_mmu_cache_off:
+ 		bic	r0, r0, #0x000c
+ #endif
+ 		mcr	p15, 0, r0, c1, c0	@ turn MMU and cache off
+-		mov	r12, lr
+-		bl	__armv7_mmu_cache_flush
+ 		mov	r0, #0
+ #ifdef CONFIG_MMU
+ 		mcr	p15, 0, r0, c8, c7, 0	@ invalidate whole TLB
+@@ -1091,11 +1118,14 @@ __armv7_mmu_cache_off:
+ 		mcr	p15, 0, r0, c7, c5, 6	@ invalidate BTC
+ 		mcr	p15, 0, r0, c7, c10, 4	@ DSB
+ 		mcr	p15, 0, r0, c7, c5, 4	@ ISB
+-		mov	pc, r12
++		mov	pc, lr
+ 
+ /*
+  * Clean and flush the cache to maintain consistency.
+  *
++ * On entry,
++ *  r0 = start address
++ *  r1 = end address (exclusive)
+  * On exit,
+  *  r1, r2, r3, r9, r10, r11, r12 corrupted
+  * This routine must preserve:
+@@ -1104,6 +1134,7 @@ __armv7_mmu_cache_off:
+ 		.align	5
+ cache_clean_flush:
+ 		mov	r3, #16
++		mov	r11, r1
+ 		b	call_cache_fn
+ 
+ __armv4_mpu_cache_flush:
+@@ -1153,6 +1184,31 @@ __armv7_mmu_cache_flush:
+ 		mcr	p15, 0, r10, c7, c14, 0	@ clean+invalidate D
+ 		b	iflush
+ hierarchical:
++		teq	r11, #0			@ no range: the whole cache
++		beq	.Lflush_by_set_way
++		mrc	p15, 0, r2, c0, c0, 1	@ read CTR
++		mov	r2, r2, lsr #16
++		and	r2, r2, #0xf		@ DminLine: log2(words per line)
++		mov	r1, #4
++		mov	r1, r1, lsl r2		@ r1 := dcache min line size
++		sub	r2, r1, #1		@ r2 := line size mask
++		bic	r0, r0, r2		@ round down start to line size
++		sub	r11, r11, #1		@ end address is exclusive
++		bic	r11, r11, r2		@ round down end to line size
++0:		cmp	r0, r11			@ finished?
++		bhi	iflush
++		mcr	p15, 0, r0, c7, c14, 1	@ Dcache clean/invalidate by VA
++		add	r0, r0, r1
++		b	0b
++
++		/*
++		 * Set/way operations can't be virtualised: KVM emulates them
++		 * with a clean+invalidate of the whole guest at the first one,
++		 * then ignores them until the guest next turns its caches on
++		 * or off. Only the EFI stub entry, which doesn't know the extent
++		 * of what the stub copied, still uses them.
++		 */
++.Lflush_by_set_way:
+ 		mcr	p15, 0, r10, c7, c10, 5	@ DMB
+ 		stmfd	sp!, {r0-r7, r9-r11}
+ 		mrc	p15, 1, r0, c0, c0, 1	@ read clidr
+@@ -1380,6 +1436,7 @@ ENTRY(efi_stub_entry)
+ 
+ 		@ Preserve return value of efi_entry() in r4
+ 		mov	r4, r0
++		mov	r1, #0			@ no range: the whole cache
+ 		bl	cache_clean_flush
+ 		bl	cache_off
+ 
