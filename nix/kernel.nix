@@ -65,6 +65,19 @@ let
     riscv64 = { target = "Image"; src = "arch/riscv/boot/Image"; dst = "Image"; };
   };
 
+  # Boot artifacts shipped beside the main one. armel also ships the kernel
+  # uncompressed, for penguin's KVM record/replay (core.rr_record): the
+  # recorder rewrites the kernel's timer reads in RAM before the vCPU first
+  # runs, and a zImage is still compressed then. It is a uImage so that
+  # QEMU's -kernel loads it at virt's RAM base + TEXT_OFFSET; a raw Image
+  # would land at +0x10000, which the kernel's PHYS_OFFSET check refuses.
+  extraBootArtifacts = {
+    armel = ''
+      mkimage -A arm -O linux -T kernel -C none -a 0x40008000 -e 0x40008000 \
+        -n "Linux-$version" -d build/arch/arm/boot/Image $out/uImage.armel
+    '';
+  };
+
   # vmlinux is the deliverable boot artifact for these families.
   deliversVmlinux = target: lib.hasPrefix "mips" target || lib.hasPrefix "powerpc" target;
 
@@ -191,6 +204,7 @@ pkgs.stdenv.mkDerivation {
     ${lib.optionalString (boot != null) ''
       cp build/${boot.src} $out/${boot.dst}.${target}
     ''}
+    ${extraBootArtifacts.${target} or ""}
     cp build/Module.symvers $out/
 
     # --- kernel-devel: the modules_prepare result, source+build merged -------
