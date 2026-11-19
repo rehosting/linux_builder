@@ -1,0 +1,85 @@
+From 4b530cacaea6a302024d484cc55224c2994be6d6 Mon Sep 17 00:00:00 2001
+From: Jacques Becker <jacques.becker20@gmail.com>
+Date: Wed, 18 Nov 2026 23:37:06 -0500
+Subject: [PATCH] ARM: clear the exclusive monitor with clrex on
+ exception return
+
+Upstream returns from exceptions with a dummy "strex" instead of
+"clrex" to clear the exclusive monitor, as a workaround for Cortex-A15
+erratum 830321. That store-exclusive almost always fails, so a 32-bit
+kernel fails one on nearly every return to user mode and from an
+exception taken in SVC mode.
+
+These kernels only run under QEMU (TCG) or as AArch32 KVM guests on
+arm64 hosts, never on a Cortex-A15. Under KVM record/replay, every
+failed store-exclusive stops the guest so the recorder can log the
+registers for the replay to check its choice of which one failed: on
+ac88u that was two thirds of all exits, and the guest got 4% of the
+vCPU thread's cycles while recording (51% with the arm64 kernel).
+
+Use clrex on v6K and later. ARMv6 without the K extensions has no clrex
+and keeps the dummy strex.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm/kernel/entry-header.S | 23 +++++++++++++++--------
+ 1 file changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm/kernel/entry-header.S b/arch/arm/kernel/entry-header.S
+index 6391728c..76fa9aa2 100644
+--- a/arch/arm/kernel/entry-header.S
++++ b/arch/arm/kernel/entry-header.S
+@@ -222,10 +222,13 @@
+ #ifndef CONFIG_THUMB2_KERNEL
+ 	@ ARM mode SVC restore
+ 	msr	spsr_cxsf, \rpsr
+-#if defined(CONFIG_CPU_V6) || defined(CONFIG_CPU_32v6K)
+-	@ We must avoid clrex due to Cortex-A15 erratum #830321
++#if defined(CONFIG_CPU_V6)
+ 	sub	r0, sp, #4			@ uninhabited address
+ 	strex	r1, r2, [r0]			@ clear the exclusive monitor
++#elif defined(CONFIG_CPU_32v6K)
++	@ Not the dummy strex for Cortex-A15 erratum #830321: see
++	@ restore_user_regs
++	clrex
+ #endif
+ 	ldmia	sp, {r0 - pc}^			@ load r0 - pc, cpsr
+ #else
+@@ -233,8 +236,7 @@
+ 	ldr	lr, [sp, #S_SP]			@ top of the stack
+ 	ldrd	r0, r1, [sp, #S_LR]		@ calling lr and pc
+ 
+-	@ We must avoid clrex due to Cortex-A15 erratum #830321
+-	strex	r2, r1, [sp, #S_LR]		@ clear the exclusive monitor
++	clrex					@ not strex: see restore_user_regs
+ 
+ 	stmdb	lr!, {r0, r1, \rpsr}		@ calling lr and rfe context
+ 	ldmia	sp, {r0 - r12}
+@@ -300,9 +302,15 @@
+ 	ldr	r1, [r2, #\offset + S_PSR]	@ get calling cpsr
+ 	ldr	lr, [r2, #\offset + S_PC]!	@ get pc
+ 	msr	spsr_cxsf, r1			@ save in spsr_svc
+-#if defined(CONFIG_CPU_V6) || defined(CONFIG_CPU_32v6K)
+-	@ We must avoid clrex due to Cortex-A15 erratum #830321
++#if defined(CONFIG_CPU_V6)
+ 	strex	r1, r2, [r2]			@ clear the exclusive monitor
++#elif defined(CONFIG_CPU_32v6K)
++	@ Upstream clears the monitor with a dummy strex instead, for
++	@ Cortex-A15 erratum #830321. These kernels run under QEMU or as
++	@ KVM guests on arm64 hosts, never on a Cortex-A15. That strex
++	@ fails on almost every exception return, and KVM record/replay
++	@ stops to log every failed store-exclusive.
++	clrex
+ #endif
+ 	.if	\fast
+ 	ldmdb	r2, {r1 - lr}^			@ get calling r1 - lr
+@@ -330,8 +338,7 @@
+ 	add	sp, sp, #\offset + S_SP
+ 	msr	spsr_cxsf, r1			@ save in spsr_svc
+ 
+-	@ We must avoid clrex due to Cortex-A15 erratum #830321
+-	strex	r1, r2, [sp]			@ clear the exclusive monitor
++	clrex					@ not strex: see above
+ 
+ 	.if	\fast
+ 	ldmdb	sp, {r1 - r12}			@ get calling r1 - r12

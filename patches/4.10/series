@@ -40,3 +40,4 @@ core/update-hypercall.h.patch
 4.10/0040-igloobase-make-the-sched_switch-hypercall-opt-in.patch
 4.10/0041-ARM-decompressor-clean-the-images-it-writes-by-VA-no.patch
 4.10/0042-ARM-forward-IGLOO-hypercalls-to-the-hypervisor-under.patch
+4.10/0043-ARM-clear-the-exclusive-monitor-with-clrex-on-except.patch
