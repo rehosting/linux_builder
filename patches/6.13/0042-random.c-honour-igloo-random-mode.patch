@@ -8,11 +8,20 @@ call sites; the only new code is one sysctl handler, explained below.
 
 wait_for_random_bytes() is the important one: under emulation the pool
 may never be credited, so its loop never terminates and the caller is
-wedged for the lifetime of the guest. That single early return covers
-getrandom(), /dev/random reads and in-kernel waiters. The two
-!crng_ready() guards are the non-blocking counterparts -- with the wait
-fixed, a caller passing GRND_NONBLOCK or O_NONBLOCK would otherwise
-still spin on -EAGAIN forever.
+wedged for the lifetime of the guest. Unblocked, it returns after one
+call to try_to_generate_entropy() -- the same single attempt
+urandom_read_iter() makes -- instead of looping. That matters because
+this function is where 6.13 runs its jitter seeding for getrandom(),
+/dev/random and in-kernel waiters (get_random_bytes_wait() and friends);
+returning before it would leave those callers on an unseeded CRNG for
+as long as interrupts take to credit it. The attempt returns at once
+without a usable cycle counter, and otherwise when the CRNG is ready or
+a signal arrives. In-kernel waiters are therefore affected by this
+setting: they no longer wait past that attempt.
+
+The two !crng_ready() guards are the non-blocking counterparts -- a
+caller passing GRND_NONBLOCK or O_NONBLOCK gets bytes instead of
+-EAGAIN, without the seeding attempt, which can sleep.
 
 random_poll() is the readiness counterpart. This tree gates it on
 crng_ready(), which is satisfied unaided here -- but that is a property
@@ -25,7 +34,8 @@ get_random_bytes_user() is the sole path that hands random bytes to
 userspace on this kernel -- urandom_read_iter(), random_read_iter() and
 the getrandom() syscall all funnel through it -- so substituting the
 deterministic stream there covers every guest-visible source without
-touching in-kernel randomness.
+touching in-kernel randomness. The substituted loop checks for a
+pending signal and reschedules every page, as the CRNG loop does.
 
 The two entropy-count reporting interfaces need the same treatment as on
 4.10, for firmware that checks how much entropy exists before deciding
@@ -37,11 +47,11 @@ file gets opposite answers on the two kernels.
 
 Stubs for CONFIG_IGLOO=n keep the call sites free of #ifdef.
 ---
- drivers/char/random.c |   81 ++++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 76 insertions(+), 5 deletions(-)
+ drivers/char/random.c | 121 ++++++++++++++++++++++++++++++---
+ 1 file changed, 111 insertions(+), 10 deletions(-)
 
 diff --git a/drivers/char/random.c b/drivers/char/random.c
-index 23ee76bbb..e65d007ec 100644
+index 23ee76bb..3558b5ad 100644
 --- a/drivers/char/random.c
 +++ b/drivers/char/random.c
 @@ -66,6 +66,13 @@
@@ -58,7 +68,7 @@ index 23ee76bbb..e65d007ec 100644
  
  /*********************************************************************
   *
-@@ -136,6 +143,14 @@ static void try_to_generate_entropy(void);
+@@ -136,6 +143,24 @@ static void try_to_generate_entropy(void);
   */
  int wait_for_random_bytes(void)
  {
@@ -66,14 +76,24 @@ index 23ee76bbb..e65d007ec 100644
 +	 * An emulated machine may never credit the pool, in which case this
 +	 * loop never terminates and the caller is wedged for the lifetime of
 +	 * the guest. See drivers/igloobase/igloo_random.c.
++	 *
++	 * Skip the wait, not the kernel's own seeding: this function is what
++	 * runs the jitter collector for getrandom(), /dev/random and in-kernel
++	 * waiters, so make the one attempt urandom_read_iter() also makes. It
++	 * returns at once on a machine without a usable cycle counter, and
++	 * otherwise once the CRNG is ready or a signal arrives; either way the
++	 * caller proceeds.
 +	 */
-+	if (igloo_random_unblocked())
++	if (igloo_random_unblocked()) {
++		if (!crng_ready())
++			try_to_generate_entropy();
 +		return 0;
++	}
 +
  	while (!crng_ready()) {
  		int ret;
  
-@@ -448,6 +463,23 @@ static ssize_t get_random_bytes_user(struct iov_iter *iter)
+@@ -448,6 +473,31 @@ static ssize_t get_random_bytes_user(struct iov_iter *iter)
  	if (unlikely(!iov_iter_count(iter)))
  		return 0;
  
@@ -89,6 +109,14 @@ index 23ee76bbb..e65d007ec 100644
 +			if (copied != want)
 +				break;
 +			left -= want;
++
++			/* As the CRNG loop below: a 1 GiB read must stay killable
++			 * and must not hog the CPU on a non-preemptible kernel. */
++			if (left && ret % PAGE_SIZE == 0) {
++				if (signal_pending(current))
++					break;
++				cond_resched();
++			}
 +		}
 +		memzero_explicit(block, sizeof(block));
 +		return ret ? (ssize_t)ret : -EFAULT;
@@ -97,17 +125,32 @@ index 23ee76bbb..e65d007ec 100644
  	/*
  	 * Immediately overwrite the ChaCha key at index 4 with random
  	 * bytes, in case userspace causes copy_to_iter() below to sleep
-@@ -1400,7 +1432,8 @@ SYSCALL_DEFINE3(getrandom, char __user *, ubuf, size_t, len, unsigned int, flags
- 	if ((flags & (GRND_INSECURE | GRND_RANDOM)) == (GRND_INSECURE | GRND_RANDOM))
+@@ -1401,11 +1451,19 @@ SYSCALL_DEFINE3(getrandom, char __user *, ubuf, size_t, len, unsigned int, flags
  		return -EINVAL;
  
--	if (!crng_ready() && !(flags & GRND_INSECURE)) {
-+	if (!crng_ready() && !igloo_random_unblocked() &&
-+	    !(flags & GRND_INSECURE)) {
- 		if (flags & GRND_NONBLOCK)
- 			return -EAGAIN;
- 		ret = wait_for_random_bytes();
-@@ -1417,7 +1450,13 @@ SYSCALL_DEFINE3(getrandom, char __user *, ubuf, size_t, len, unsigned int, flags
+ 	if (!crng_ready() && !(flags & GRND_INSECURE)) {
+-		if (flags & GRND_NONBLOCK)
+-			return -EAGAIN;
+-		ret = wait_for_random_bytes();
+-		if (unlikely(ret))
+-			return ret;
++		/*
++		 * Unblocked, a non-blocking caller gets bytes instead of
++		 * -EAGAIN; a blocking one still goes through
++		 * wait_for_random_bytes(), which then seeds once and returns.
++		 */
++		if (flags & GRND_NONBLOCK) {
++			if (!igloo_random_unblocked())
++				return -EAGAIN;
++		} else {
++			ret = wait_for_random_bytes();
++			if (unlikely(ret))
++				return ret;
++		}
+ 	}
+ 
+ 	ret = import_ubuf(ITER_DEST, ubuf, len, &iter);
+@@ -1417,7 +1475,13 @@ SYSCALL_DEFINE3(getrandom, char __user *, ubuf, size_t, len, unsigned int, flags
  static __poll_t random_poll(struct file *file, poll_table *wait)
  {
  	poll_wait(file, &crng_init_wait, wait);
@@ -122,16 +165,23 @@ index 23ee76bbb..e65d007ec 100644
  }
  
  static ssize_t write_pool_user(struct iov_iter *iter)
-@@ -1481,7 +1520,7 @@ static ssize_t random_read_iter(struct kiocb *kiocb, struct iov_iter *iter)
- {
- 	int ret;
+@@ -1483,8 +1547,13 @@ static ssize_t random_read_iter(struct kiocb *kiocb, struct iov_iter *iter)
  
--	if (!crng_ready() &&
-+	if (!crng_ready() && !igloo_random_unblocked() &&
+ 	if (!crng_ready() &&
  	    ((kiocb->ki_flags & (IOCB_NOWAIT | IOCB_NOIO)) ||
- 	     (kiocb->ki_filp->f_flags & O_NONBLOCK)))
- 		return -EAGAIN;
-@@ -1500,7 +1539,16 @@ static long random_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+-	     (kiocb->ki_filp->f_flags & O_NONBLOCK)))
+-		return -EAGAIN;
++	     (kiocb->ki_filp->f_flags & O_NONBLOCK))) {
++		/* Unblocked: bytes now, without the seeding attempt, which
++		 * can sleep. */
++		if (!igloo_random_unblocked())
++			return -EAGAIN;
++		return get_random_bytes_user(iter);
++	}
+ 
+ 	ret = wait_for_random_bytes();
+ 	if (ret != 0)
+@@ -1500,7 +1569,16 @@ static long random_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
  	switch (cmd) {
  	case RNDGETENTCNT:
  		/* Inherently racy, no point locking. */
@@ -149,7 +199,7 @@ index 23ee76bbb..e65d007ec 100644
  			return -EFAULT;
  		return 0;
  	case RNDADDTOENTCNT:
-@@ -1665,6 +1713,29 @@ static int proc_do_rointvec(const struct ctl_table *table, int write, void *buf,
+@@ -1665,6 +1743,29 @@ static int proc_do_rointvec(const struct ctl_table *table, int write, void *buf,
  	return write ? 0 : proc_dointvec(table, 0, buf, lenp, ppos);
  }
  
@@ -179,7 +229,7 @@ index 23ee76bbb..e65d007ec 100644
  static struct ctl_table random_table[] = {
  	{
  		.procname	= "poolsize",
-@@ -1678,7 +1749,7 @@ static struct ctl_table random_table[] = {
+@@ -1678,7 +1779,7 @@ static struct ctl_table random_table[] = {
  		.data		= &input_pool.init_bits,
  		.maxlen		= sizeof(int),
  		.mode		= 0444,
