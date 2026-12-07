@@ -234,13 +234,14 @@ static void test_cached_retries_enodev_before_memoising(void)
 {
 	/* A host that is merely late still gets picked up. */
 	struct igloo_setting_cache cache = { 0 };
-	int i;
+	int i, wrong = 0;
 
 	reset();
 	host_absent();
 	for (i = 0; i < NODEV_RETRIES - 1; i++)
-		CHECK(igloo_setting_u64_cached(&cache, "random.mode", 0) == 0,
-		      "should fall back to the default");
+		if (igloo_setting_u64_cached(&cache, "random.mode", 0) != 0)
+			wrong++;
+	CHECK(wrong == 0, "a retry did not return the default");
 	CHECK(!cache.resolved, "ENODEV was cached before the retry limit");
 
 	host_replies(OK | CACHEABLE, 2);
@@ -255,13 +256,15 @@ static void test_cached_memoises_enodev_after_the_retry_limit(void)
 	/* No settings plugin on the host: after the retries the default sticks
 	 * and the hot path stops issuing hypercalls. */
 	struct igloo_setting_cache cache = { 0 };
-	int i;
+	int i, wrong = 0;
+
 
 	reset();
 	host_absent();
 	for (i = 0; i < 1000; i++)
-		CHECK(igloo_setting_u64_cached(&cache, "random.mode", 5) == 5,
-		      "should fall back to the default");
+		if (igloo_setting_u64_cached(&cache, "random.mode", 5) != 5)
+			wrong++;
+	CHECK(wrong == 0, "%d of 1000 calls did not return the default", wrong);
 	CHECK(cache.resolved, "ENODEV was never memoised");
 	CHECK(host_calls == NODEV_RETRIES,
 	      "%d hypercalls for 1000 calls, expected %d", host_calls,
