@@ -9,9 +9,10 @@
 #
 # What it cannot check is that the code compiles as kernel code for a real
 # target; that is what the nix kernel builds are for. What the kernel builds
-# cannot check is the behaviour below -- above all that -ENODEV is never
-# memoised, which a booted guest would not reveal: it would simply ignore the
-# setting and look fine.
+# cannot check is the behaviour below -- above all how -ENODEV is memoised
+# (only after a few retries), which a booted guest would not reveal: retrying
+# forever looks fine but costs a hypercall per random read, and caching at once
+# would quietly ignore a late host.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,10 +46,13 @@ $(wc -l < "$WORK/igloo_random.c") lines from the series"
 grep -q 'IGLOO_HYP_GET_SETTING   = 0x5337' \
      "$ROOT/patches/core/add-igloo-settings.patch" \
   || { echo "FAIL: the hypercall number moved; update tests/shim/igloobasehypercalls.h" >&2; exit 1; }
-for field in 'u64 value;' 'bool resolved;'; do
+for field in 'u64 value;' 'bool resolved;' 'unsigned int nodev_misses;'; do
     grep -qF "$field" "$ROOT/patches/core/add-igloo-settings.patch" \
       || { echo "FAIL: struct igloo_setting_cache changed ($field); update tests/shim/igloo.h" >&2; exit 1; }
 done
+grep -q '^+#define IGLOO_SETTING_NODEV_RETRIES	8$' \
+     "$ROOT/patches/core/add-igloo-settings.patch" \
+  || { echo "FAIL: IGLOO_SETTING_NODEV_RETRIES changed; update NODEV_RETRIES in igloobase_test.c" >&2; exit 1; }
 echo "shim guards OK"
 
 # --- build ----------------------------------------------------------------- #
@@ -63,7 +67,7 @@ echo "built clean with -Wall -Wextra -Werror"
 # The random.mode cache is a file static resolved once per process, which is the
 # behaviour under test -- so each mode gets its own process.
 rc=0
-for m in settings mode-off mode-unblock mode-deterministic mode-absent mode-unset; do
+for m in settings mode-off mode-unblock mode-deterministic mode-absent mode-absent-bounded mode-unset mode-out-of-range; do
     "$WORK/igloobase_test" "$m" || rc=1
 done
 
