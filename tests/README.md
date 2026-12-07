@@ -18,11 +18,14 @@ The two gates catch disjoint failures:
 | `./tests/run.sh` | behaviour of the logic | anything arch- or kernel-header-specific |
 
 The gap that motivated this is `igloo_setting_u64_cached()`. Settings are
-immutable for a run, so a resolved answer is memoisable — but `-ENODEV` ("this
-Penguin is too old to implement the op") is *not*, because caching it would pin
-the caller to its compiled-in default for the rest of the boot. Get that wrong
-and nothing looks broken: the kernel builds, the guest boots, and the setting is
-simply ignored. No kernel build and no boot test can see it. `tests/run.sh` can.
+immutable for a run, so a resolved answer is memoisable. `-ENODEV` ("nothing on
+the host answered": an older Penguin, or a project without the settings plugin)
+is retried a bounded number of times and only then memoised as the default.
+Caching it at once would ignore a late host; retrying forever would issue a
+hypercall on every random read for the life of the guest. Get either wrong and
+nothing looks broken: the kernel builds and the guest boots. No kernel build and
+no boot test can see it. `tests/run.sh` can. (The cache's SMP ordering is not
+exercised here: the test is single-threaded.)
 
 The same goes for the ABSENT sentinel (an unhandled hypercall leaves guest
 memory untouched, and that — not the hypercall's return register, whose value on

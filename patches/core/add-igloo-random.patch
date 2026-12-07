@@ -5,16 +5,21 @@ Subject: igloobase: add the random.mode policy and a deterministic stream
 
 First consumer of the settings interface, and the shared half of the fix
 for guests having no entropy source. Three modes: off is stock, unblock
-makes entropy waits return immediately, deterministic additionally
-substitutes guest-visible random output with a reproducible keystream.
+stops entropy waits from waiting (output then comes from a CRNG that
+may not be seeded yet), deterministic additionally substitutes
+guest-visible random output with a fixed counter-driven keystream. The
+keystream is the same every boot, but which process reads which part
+of it depends on the interleaving of reads, so per-process bytes are
+not guaranteed to repeat across runs. A mode value this kernel does not
+know is treated as off.
 
 The policy and the stream live here rather than in drivers/char/random.c
 so the two per-version random.c patches are only call sites -- 4.10 and
 6.13 random.c share almost no structure, and duplicating this logic
 across both would guarantee they drift.
 
-In-kernel randomness is deliberately untouched. Only the paths that hand
-bytes to the guest are substituted: making get_random_uNN() deterministic
+In-kernel random output is deliberately untouched. Only the paths that
+hand bytes to the guest are substituted: making get_random_uNN() deterministic
 would give every ephemeral port and hash seed a constant value, which
 breaks things that the guest-facing paths do not.
 
@@ -24,9 +29,9 @@ twice can spin on a uniqueness check, which would trade one hang for
 another.
 ---
  drivers/igloobase/Makefile       |   2 +-
- drivers/igloobase/igloo_random.c | 113 +++++++++++++++++++++++++++++++
+ drivers/igloobase/igloo_random.c | 131 +++++++++++++++++++++++++++++++
  include/igloo.h                  |   8 +++
- 3 files changed, 122 insertions(+), 1 deletion(-)
+ 3 files changed, 140 insertions(+), 1 deletion(-)
  create mode 100644 drivers/igloobase/igloo_random.c
 
 diff --git a/drivers/igloobase/Makefile b/drivers/igloobase/Makefile
@@ -45,7 +50,7 @@ new file mode 100644
 index 0000000..332442e
 --- /dev/null
 +++ b/drivers/igloobase/igloo_random.c
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,131 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IGLOO randomness policy for rehosting.
@@ -59,20 +64,30 @@ index 0000000..332442e
 + * Modes, from the "random.mode" setting:
 + *
 + *   off (0)		 stock kernel behaviour.
-+ *   unblock (1)	 waits for CRNG seeding return immediately. Output is
-+ *			 still the kernel's own CRNG, so it varies per run.
-+ *   deterministic (2)	 as unblock, and guest-visible random output becomes a
-+ *			 fixed keystream, so two runs of the same rehost read
-+ *			 identical bytes.
++ *   unblock (1)	 waits for CRNG seeding stop waiting (6.13 first makes
++ *			 one jitter-seeding attempt). Output comes from the
++ *			 kernel's CRNG, which may not be seeded yet: it varies
++ *			 per run but is not guaranteed unpredictable.
++ *   deterministic (2)	 as unblock, and guest-visible random output (reads of
++ *			 /dev/random and /dev/urandom, getrandom()) comes from a
++ *			 fixed counter-driven keystream instead. The stream is
++ *			 the same every boot, but it is shared by all readers,
++ *			 so which process gets which bytes depends on the order
++ *			 of reads, and that varies with TCG timing and SMP.
++ *			 AT_RANDOM, ASLR, boot_id and uuid stay random.
++ *
++ * Any other value is treated as off.
 + *
 + * Cryptographic quality is explicitly a non-goal here: for rehosting,
 + * reproducibility is worth more than unpredictability.
 + *
 + * In-kernel consumers -- get_random_bytes(), the get_random_uNN() family,
-+ * ephemeral port selection, hash seeds, stack canaries -- are deliberately
-+ * left alone. Only the paths that hand bytes to the guest are substituted.
-+ * Fixing the in-kernel ones would give every port and hash the same value,
-+ * which breaks things that the guest-visible paths do not.
++ * ephemeral port selection, hash seeds, stack canaries -- keep the kernel's
++ * own output in every mode. Only the paths that hand bytes to the guest are
++ * substituted. Fixing the in-kernel ones would give every port and hash the
++ * same value, which breaks things that the guest-visible paths do not. (On
++ * 6.13, in-kernel *waiters* such as get_random_bytes_wait() do stop waiting
++ * once unblocked; see that kernel's random.c patch.)
 + */
 +
 +#include <linux/atomic.h>
@@ -93,8 +108,15 @@ index 0000000..332442e
 +
 +static u64 igloo_random_mode(void)
 +{
-+	return igloo_setting_u64_cached(&igloo_random_mode_cache, "random.mode",
-+					IGLOO_RANDOM_OFF);
++	u64 mode = igloo_setting_u64_cached(&igloo_random_mode_cache,
++					    "random.mode", IGLOO_RANDOM_OFF);
++
++	/*
++	 * A value this kernel does not know (a newer Penguin, or a bad config
++	 * that got past validation) means stock behaviour, not "the strongest
++	 * mode there is".
++	 */
++	return mode <= IGLOO_RANDOM_DETERMINISTIC ? mode : IGLOO_RANDOM_OFF;
 +}
 +
 +/**
@@ -122,8 +144,9 @@ index 0000000..332442e
 + * A global counter rather than a per-open or offset-derived one. Successive
 + * reads must differ -- a guest that generates two nonces and gets the same
 + * value twice can spin on a uniqueness retry loop, which would trade one hang
-+ * for another -- while a deterministic boot issues the same sequence of reads
-+ * every time, so the stream replays identically across runs.
++ * for another. The stream itself replays identically every boot; a given
++ * process's bytes do only if the interleaving of reads across processes is
++ * the same, which TCG timing and SMP do not guarantee.
 + */
 +static atomic64_t igloo_random_counter;
 +
@@ -163,7 +186,7 @@ diff --git a/include/igloo.h b/include/igloo.h
 index 18765c8..3924204 100644
 --- a/include/igloo.h
 +++ b/include/igloo.h
-@@ -38,4 +38,12 @@ int igloo_setting_u64(const char *key, u64 *out, bool *cacheable);
+@@ -39,4 +39,12 @@ int igloo_setting_u64(const char *key, u64 *out, bool *cacheable);
  u64 igloo_setting_u64_cached(struct igloo_setting_cache *cache,
  			     const char *key, u64 def);
  

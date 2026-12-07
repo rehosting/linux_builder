@@ -6,5 +6,4 @@
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define READ_ONCE(x)		(*(volatile __typeof__(x) *)&(x))
 #define WRITE_ONCE(x, v)	(*(volatile __typeof__(x) *)&(x) = (v))
-#define smp_wmb()		__atomic_thread_fence(__ATOMIC_RELEASE)
 #endif

@@ -6,6 +6,7 @@
 struct igloo_setting_cache {
 	u64 value;
 	bool resolved;
+	unsigned int nodev_misses;
 };
 int igloo_setting_u64(const char *key, u64 *out, bool *cacheable);
 u64 igloo_setting_u64_cached(struct igloo_setting_cache *cache,

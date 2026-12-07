@@ -13,16 +13,18 @@ once userspace is up.
 Four outcomes are distinguished so a caller can tell "you configured
 nothing" from "we disagree about what settings exist" from "this host is
 too old to ask": 0, -ENODATA, -ENOENT and -ENODEV respectively. Settings
-are immutable for a run, so answers are memoisable -- except -ENODEV,
-which must not be cached or a caller would be pinned to its default for
-the rest of the boot. igloo_setting_u64_cached() implements that rule in
-one place.
+are immutable for a run, so answers are memoisable. -ENODEV is retried a
+few times and then memoised as the default, so a project without the
+settings plugin does not pay a hypercall on every random read for the
+life of the guest. The resolved flag is published with release/acquire
+ordering, so another CPU never sees it ahead of the value.
+igloo_setting_u64_cached() implements those rules in one place.
 ---
  drivers/igloobase/Makefile              |   3 +-
- drivers/igloobase/igloo_settings.c      | 164 ++++++++++++++++++++++++
+ drivers/igloobase/igloo_settings.c      | 188 ++++++++++++++++++++++++
  drivers/igloobase/igloobasehypercalls.h |   1 +
- include/igloo.h                         |  17 +++
- 4 files changed, 184 insertions(+), 1 deletion(-)
+ include/igloo.h                         |  18 +++
+ 4 files changed, 209 insertions(+), 1 deletion(-)
  create mode 100644 drivers/igloobase/igloo_settings.c
 
 diff --git a/drivers/igloobase/Makefile b/drivers/igloobase/Makefile
@@ -41,7 +43,7 @@ new file mode 100644
 index 0000000..e221aa9
 --- /dev/null
 +++ b/drivers/igloobase/igloo_settings.c
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,188 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IGLOO run settings.
@@ -62,14 +64,17 @@ index 0000000..e221aa9
 + *   -ENOENT	the host does not recognise the key, i.e. this kernel and the
 + *		plugin disagree about the setting namespace. The host logs it;
 + *		use your default.
-+ *   -ENODEV	the host does not implement the settings op at all (an older
-+ *		Penguin). Use your default and do NOT cache the answer.
++ *   -ENODEV	nothing on the host answered: an older Penguin, or a project
++ *		that does not load the settings plugin. Use your default.
 + *
 + * Settings are immutable for the run, so a resolved answer is good for the
-+ * lifetime of the boot. -ENODEV is not a resolved answer: caching it would
-+ * pin a caller to its default forever, which is the one mistake that would
-+ * quietly defeat this whole mechanism. igloo_setting_u64_cached() implements
-+ * that rule once so callers do not each reimplement it.
++ * lifetime of the boot. -ENODEV is retried, but only a few times:
++ * igloo_setting_u64_cached() memoises the default after
++ * IGLOO_SETTING_NODEV_RETRIES unanswered queries. Penguin registers its
++ * hypercall handlers before the guest's first instruction, so a host that has
++ * not answered by then will not; asking forever would put a hypercall (a VM
++ * exit under KVM) on every random read for the life of the guest. Callers use
++ * igloo_setting_u64_cached() rather than reimplementing this.
 + *
 + * Only u64 settings exist: booleans are 0/1 and enums are small integers,
 + * which covers every consumer so far. Add a string variant when something
@@ -81,6 +86,7 @@ index 0000000..e221aa9
 +#include <linux/kernel.h>
 +#include <linux/spinlock.h>
 +#include <linux/types.h>
++#include <asm/barrier.h>
 +
 +#include "hypercall.h"
 +#include "igloo.h"
@@ -171,15 +177,27 @@ index 0000000..e221aa9
 +}
 +EXPORT_SYMBOL(igloo_setting_u64);
 +
++/*
++ * Unanswered queries igloo_setting_u64_cached() tolerates before it memoises
++ * the default. More than one, so a host that is merely late still gets a few
++ * chances; small, because each miss is a hypercall on a hot path.
++ */
++#define IGLOO_SETTING_NODEV_RETRIES	8
++
 +/**
 + * igloo_setting_u64_cached - resolve a setting once, then reuse the answer
 + * @cache: caller-owned storage, zero-initialised
 + * @key: dotted setting name
 + * @def: value to use when the host has nothing to say
 + *
-+ * Returns the setting's value, or @def. A host that cannot answer yet
-+ * (-ENODEV) is deliberately not memoised, so a later call can still pick up
-+ * the real value.
++ * Returns the setting's value, or @def. An unanswered query (-ENODEV) is
++ * retried on later calls, up to IGLOO_SETTING_NODEV_RETRIES times in all;
++ * after that @def is memoised like any other answer.
++ *
++ * Safe to call from several CPUs at once. The value is published before the
++ * resolved flag with release/acquire ordering, so a CPU that sees the flag
++ * also sees the value. Racing first calls may each ask the host; settings are
++ * immutable, so they store the same value.
 + */
 +u64 igloo_setting_u64_cached(struct igloo_setting_cache *cache,
 +			     const char *key, u64 def)
@@ -188,19 +206,27 @@ index 0000000..e221aa9
 +	u64 value;
 +	int rc;
 +
-+	if (READ_ONCE(cache->resolved))
++	/* Pairs with smp_store_release() below. */
++	if (smp_load_acquire(&cache->resolved))
 +		return READ_ONCE(cache->value);
 +
 +	rc = igloo_setting_u64(key, &value, &cacheable);
-+	if (rc == -ENODEV)
-+		return def;
-+	if (rc)
++	if (rc == -ENODEV) {
++		/* Racy on purpose: a lost increment costs one extra query. */
++		unsigned int misses = READ_ONCE(cache->nodev_misses) + 1;
++
++		WRITE_ONCE(cache->nodev_misses, misses);
++		if (misses < IGLOO_SETTING_NODEV_RETRIES)
++			return def;
 +		value = def;
++		cacheable = true;
++	} else if (rc) {
++		value = def;
++	}
 +
 +	if (cacheable) {
 +		WRITE_ONCE(cache->value, value);
-+		smp_wmb();
-+		WRITE_ONCE(cache->resolved, true);
++		smp_store_release(&cache->resolved, true);
 +	}
 +
 +	return value;
@@ -221,7 +247,7 @@ diff --git a/include/igloo.h b/include/igloo.h
 index 1de6832..18765c8 100644
 --- a/include/igloo.h
 +++ b/include/igloo.h
-@@ -21,4 +21,21 @@ struct syscall_metadata *igloo_get_syscall_metadata_copy(int nr);
+@@ -21,4 +21,22 @@ struct syscall_metadata *igloo_get_syscall_metadata_copy(int nr);
  int igloo_get_syscall_metadata_count_copy(void);
  struct syscall_metadata *igloo_get_syscall_metadata_by_index_copy(int index);
  
@@ -236,6 +262,7 @@ index 1de6832..18765c8 100644
 +struct igloo_setting_cache {
 +	u64 value;
 +	bool resolved;
++	unsigned int nodev_misses;
 +};
 +
 +int igloo_setting_u64(const char *key, u64 *out, bool *cacheable);

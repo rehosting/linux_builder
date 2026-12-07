@@ -9,11 +9,11 @@
  * This covers what neither a kernel build nor a boot test can see:
  *
  *  - The caching rule. A resolved answer is memoisable because settings are
- *    immutable for a run; -ENODEV ("this Penguin does not implement the op")
- *    is NOT, because caching it would pin the caller to its default for the
- *    rest of the boot. That single mistake would quietly defeat the whole
- *    mechanism, and a booted guest would look fine -- it would just ignore
- *    the setting.
+ *    immutable for a run. -ENODEV ("nothing on the host answered") is
+ *    retried a bounded number of times and then memoised as the default:
+ *    retrying forever would put a hypercall on every random read for the
+ *    life of the guest, and memoising at once would ignore a late host.
+ *    Neither mistake is visible in a booted guest.
  *  - The ABSENT sentinel. An unhandled hypercall leaves guest memory
  *    untouched; that, and not the hypercall's return register (whose value on
  *    an unhandled call is architecture-specific), is how the kernel detects an
@@ -227,22 +227,50 @@ static void test_cached_memoises_the_default_for_unset(void)
 	CHECK(host_calls == 1, "queried %d times, expected 1", host_calls);
 }
 
-static void test_cached_does_not_memoise_enodev(void)
+/* Must match IGLOO_SETTING_NODEV_RETRIES in igloo_settings.c; run.sh checks. */
+#define NODEV_RETRIES 8
+
+static void test_cached_retries_enodev_before_memoising(void)
 {
-	/* THE load-bearing test. An older Penguin must not pin the caller to its
-	 * default for the rest of the boot. */
+	/* A host that is merely late still gets picked up. */
 	struct igloo_setting_cache cache = { 0 };
+	int i;
 
 	reset();
 	host_absent();
-	CHECK(igloo_setting_u64_cached(&cache, "random.mode", 0) == 0,
-	      "should fall back to the default");
-	CHECK(!cache.resolved, "ENODEV was cached");
+	for (i = 0; i < NODEV_RETRIES - 1; i++)
+		CHECK(igloo_setting_u64_cached(&cache, "random.mode", 0) == 0,
+		      "should fall back to the default");
+	CHECK(!cache.resolved, "ENODEV was cached before the retry limit");
 
 	host_replies(OK | CACHEABLE, 2);
 	CHECK(igloo_setting_u64_cached(&cache, "random.mode", 0) == 2,
 	      "did not pick up the real value after the host appeared");
-	CHECK(host_calls == 2, "queried %d times, expected 2", host_calls);
+	CHECK(host_calls == NODEV_RETRIES, "queried %d times, expected %d",
+	      host_calls, NODEV_RETRIES);
+}
+
+static void test_cached_memoises_enodev_after_the_retry_limit(void)
+{
+	/* No settings plugin on the host: after the retries the default sticks
+	 * and the hot path stops issuing hypercalls. */
+	struct igloo_setting_cache cache = { 0 };
+	int i;
+
+	reset();
+	host_absent();
+	for (i = 0; i < 1000; i++)
+		CHECK(igloo_setting_u64_cached(&cache, "random.mode", 5) == 5,
+		      "should fall back to the default");
+	CHECK(cache.resolved, "ENODEV was never memoised");
+	CHECK(host_calls == NODEV_RETRIES,
+	      "%d hypercalls for 1000 calls, expected %d", host_calls,
+	      NODEV_RETRIES);
+
+	/* Memoised means memoised: a host appearing later is not consulted. */
+	host_replies(OK | CACHEABLE, 2);
+	CHECK(igloo_setting_u64_cached(&cache, "random.mode", 5) == 5,
+	      "a memoised default changed");
 }
 
 static void test_cached_honours_a_non_cacheable_answer(void)
@@ -322,6 +350,29 @@ static void test_mode_defaults_to_off_against_an_old_host(void)
 	host_absent();
 	CHECK(!igloo_random_unblocked(),
 	      "an unanswered query must leave stock behaviour");
+}
+
+static void test_mode_out_of_range_is_off(void)
+{
+	/* A mode this kernel does not know must not mean "deterministic" just
+	 * because it compares >= 2. */
+	reset();
+	host_replies(OK | CACHEABLE, 7);
+	CHECK(!igloo_random_unblocked(), "mode 7 must not unblock");
+	CHECK(!igloo_random_deterministic(), "mode 7 must not substitute");
+}
+
+static void test_mode_absent_stops_asking(void)
+{
+	int i;
+
+	reset();
+	host_absent();
+	for (i = 0; i < 100; i++)
+		igloo_random_unblocked();
+	CHECK(host_calls == NODEV_RETRIES,
+	      "%d hypercalls for 100 checks against an absent host, expected %d",
+	      host_calls, NODEV_RETRIES);
 }
 
 static void test_mode_unset_defaults_to_off(void)
@@ -437,7 +488,8 @@ int main(int argc, char **argv)
 		test_null_arguments_are_rejected();
 		test_cached_resolves_once();
 		test_cached_memoises_the_default_for_unset();
-		test_cached_does_not_memoise_enodev();
+		test_cached_retries_enodev_before_memoising();
+		test_cached_memoises_enodev_after_the_retry_limit();
 		test_cached_honours_a_non_cacheable_answer();
 		test_cached_falls_back_on_unknown();
 		test_cached_can_memoise_zero();
@@ -454,6 +506,10 @@ int main(int argc, char **argv)
 		test_mode_deterministic();
 	} else if (!strcmp(mode, "mode-absent")) {
 		test_mode_defaults_to_off_against_an_old_host();
+	} else if (!strcmp(mode, "mode-absent-bounded")) {
+		test_mode_absent_stops_asking();
+	} else if (!strcmp(mode, "mode-out-of-range")) {
+		test_mode_out_of_range_is_off();
 	} else if (!strcmp(mode, "mode-unset")) {
 		test_mode_unset_defaults_to_off();
 	} else {
