@@ -11,9 +11,20 @@ crng_wait_ready() covers getrandom() without GRND_RANDOM; its
 !crng_ready() caller is patched too so GRND_NONBLOCK does not
 short-circuit to -EAGAIN instead. _random_read() serves /dev/random and
 getrandom(GRND_RANDOM) from the blocking pool, which is never credited
-under emulation, so the wait at the bottom of its loop never ends --
-returning from the CRNG instead is exactly the semantics Linux itself
-adopted in 5.18. urandom_read() covers /dev/urandom.
+under emulation, so the wait at the bottom of its loop never ends; while
+unblocked it returns CRNG output instead. That is close to, but not the
+same as, 5.18+: there /dev/random waits once for the CRNG to be seeded,
+and this returns whether or not it is. urandom_read() covers
+/dev/urandom.
+
+This kernel has no jitter seeding in its wait path (that arrived in
+5.4): crng_wait_ready() only sleeps until interrupts seed the CRNG, so
+skipping it skips no seeding work.
+
+In deterministic mode the substituted read keeps urandom_read()'s
+per-read cap and, like extract_crng_user(), checks for a pending signal
+and reschedules every page, so a 1 GiB read stays killable and does not
+hog a non-preemptible CPU.
 
 random_poll() has to be patched as well, and is easy to miss: it derives
 its mask from the input pool directly rather than from anything
@@ -35,11 +46,11 @@ the same answer -- the two are different interfaces onto one pool, and
 having entropy_avail read full while the ioctl read zero is its own
 trap for anything that loops on the ioctl waiting for a threshold.
 ---
- drivers/char/random.c |   71 ++++++++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 69 insertions(+), 2 deletions(-)
+ drivers/char/random.c | 87 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 85 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/char/random.c b/drivers/char/random.c
-index 1ef26403..09c47128 100644
+index 1ef26403..e5183de1 100644
 --- a/drivers/char/random.c
 +++ b/drivers/char/random.c
 @@ -269,6 +269,13 @@
@@ -70,18 +81,33 @@ index 1ef26403..09c47128 100644
  	wait_event_interruptible(crng_init_wait, crng_ready());
  }
  
-@@ -1698,6 +1712,28 @@ void rand_initialize_disk(struct gendisk *disk)
+@@ -1698,6 +1712,43 @@ void rand_initialize_disk(struct gendisk *disk)
  }
  #endif
  
++/*
++ * random.mode=deterministic: serve a read from igloo_random_fill(). Bounded and
++ * interruptible the way extract_crng_user() is -- the same per-read cap as
++ * urandom_read(), and a resched/signal check every page -- so a 1 GiB read
++ * neither hogs a non-preemptible CPU nor becomes unkillable.
++ */
 +static ssize_t igloo_random_read_user(char __user *buf, size_t nbytes)
 +{
 +	u8 block[64];
 +	size_t done = 0;
 +	ssize_t ret;
 +
++	nbytes = min_t(size_t, nbytes, INT_MAX >> (ENTROPY_SHIFT + 3));
 +	while (done < nbytes) {
 +		size_t want = min(nbytes - done, sizeof(block));
++
++		if (done && done % PAGE_SIZE == 0) {
++			if (signal_pending(current)) {
++				ret = done;
++				goto out;
++			}
++			cond_resched();
++		}
 +
 +		igloo_random_fill(block, want);
 +		if (copy_to_user(buf + done, block, want)) {
@@ -99,14 +125,15 @@ index 1ef26403..09c47128 100644
  static ssize_t
  _random_read(int nonblock, char __user *buf, size_t nbytes)
  {
-@@ -1706,6 +1742,16 @@ _random_read(int nonblock, char __user *buf, size_t nbytes)
+@@ -1706,6 +1757,17 @@ _random_read(int nonblock, char __user *buf, size_t nbytes)
  	if (nbytes == 0)
  		return 0;
  
 +	/*
 +	 * The blocking pool is never credited under emulation, so the wait at
 +	 * the bottom of the loop below never ends. Serve /dev/random from the
-+	 * CRNG instead -- the semantics Linux itself adopted in 5.18.
++	 * CRNG instead, seeded or not (5.18+ still waits once for the CRNG
++	 * here; this does not).
 +	 */
 +	if (igloo_random_deterministic())
 +		return igloo_random_read_user(buf, nbytes);
@@ -116,7 +143,7 @@ index 1ef26403..09c47128 100644
  	nbytes = min_t(size_t, nbytes, SEC_XFER_SIZE);
  	while (1) {
  		n = extract_entropy_user(&blocking_pool, buf, nbytes);
-@@ -1751,6 +1797,9 @@ urandom_read(struct file *file, char __user *buf, size_t nbytes, loff_t *ppos)
+@@ -1751,6 +1813,9 @@ urandom_read(struct file *file, char __user *buf, size_t nbytes, loff_t *ppos)
  		crng_init_cnt = 0;
  		spin_unlock_irqrestore(&primary_crng.lock, flags);
  	}
@@ -126,7 +153,7 @@ index 1ef26403..09c47128 100644
  	nbytes = min_t(size_t, nbytes, INT_MAX >> (ENTROPY_SHIFT + 3));
  	ret = extract_crng_user(buf, nbytes);
  	trace_urandom_read(8 * nbytes, 0, ENTROPY_BITS(&input_pool));
-@@ -1765,7 +1814,14 @@ random_poll(struct file *file, poll_table * wait)
+@@ -1765,7 +1830,14 @@ random_poll(struct file *file, poll_table * wait)
  	poll_wait(file, &random_read_wait, wait);
  	poll_wait(file, &random_write_wait, wait);
  	mask = 0;
@@ -142,7 +169,7 @@ index 1ef26403..09c47128 100644
  		mask |= POLLIN | POLLRDNORM;
  	if (ENTROPY_BITS(&input_pool) < random_write_wakeup_bits)
  		mask |= POLLOUT | POLLWRNORM;
-@@ -1816,6 +1872,15 @@ static long random_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+@@ -1816,6 +1888,15 @@ static long random_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
  	case RNDGETENTCNT:
  		/* inherently racy, no point locking */
  		ent_count = ENTROPY_BITS(&input_pool);
@@ -158,7 +185,7 @@ index 1ef26403..09c47128 100644
  		if (put_user(ent_count, p))
  			return -EFAULT;
  		return 0;
-@@ -1889,7 +1954,7 @@ SYSCALL_DEFINE3(getrandom, char __user *, buf, size_t, count,
+@@ -1889,7 +1970,7 @@ SYSCALL_DEFINE3(getrandom, char __user *, buf, size_t, count,
  	if (flags & GRND_RANDOM)
  		return _random_read(flags & GRND_NONBLOCK, buf, count);
  
@@ -167,7 +194,7 @@ index 1ef26403..09c47128 100644
  		if (flags & GRND_NONBLOCK)
  			return -EAGAIN;
  		crng_wait_ready();
-@@ -1960,6 +2025,8 @@ static int proc_do_entropy(struct ctl_table *table, int write,
+@@ -1960,6 +2041,8 @@ static int proc_do_entropy(struct ctl_table *table, int write,
  	int entropy_count;
  
  	entropy_count = *(int *)table->data >> ENTROPY_SHIFT;
