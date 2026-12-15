@@ -60,7 +60,7 @@ pkgs.runCommand "igloo-shape-check"
 
   ${lib.concatMapStringsSep "\n"
     (c:
-      let e = expect.${c.target} or null; in
+      let e = expect.${c.base} or null; in
       if e == null then ''
         report "${c.version}/${c.target}" "SKIP" "no honest expectation for this target name"
       '' else ''
@@ -70,7 +70,7 @@ pkgs.runCommand "igloo-shape-check"
         # from), so checking $out would silently skip armel, arm64, loongarch64,
         # riscv64 and x86_64 -- five of thirteen, and exactly the kind of
         # partial coverage this check exists to prevent.
-        for f in ${c.kernel.vmlinux}/vmlinux.${c.target} ${c.perf}/perf.${c.target}; do
+        for f in ${c.kernel.vmlinux}/vmlinux.${c.target} ${c.perf}/perf.${c.base}; do
           [ -f "$f" ] || { report "${c.version}/${c.target}" "MISSING" "$f"; fail=1; continue; }
           desc=$(file -b "$f")
           case "$desc" in

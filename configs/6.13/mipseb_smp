@@ -1,0 +1,2 @@
+#include "mipseb"
+#include "mips32-smp.inc"

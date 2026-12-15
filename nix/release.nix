@@ -15,7 +15,8 @@
 # perf.<target> is built for EVERY cell -- see nix/perf.nix. build.sh swallows
 # perf build failures, so rehosting/penguin:latest ships perf for only 3 of 13
 # targets (armel, loongarch64, mips64el) without that ever being a decision.
-# Here a failing arch fails the build instead.
+# Here a failing arch fails the build instead. A variant (nix/variants.nix)
+# ships none: perf.<base> is the same binary.
 { pkgs }:
 
 let
@@ -41,7 +42,7 @@ rec {
           done
           cp ${c.osi} $out/osi.${c.target}.config
           cp ${c.cosi} $out/cosi.${c.target}.json.xz
-          cp ${c.perf}/perf.${c.target} $out/perf.${c.target}
+          ${lib.optionalString (c.base == c.target) "cp ${c.perf}/perf.${c.target} $out/perf.${c.target}"}
         '')
         cells}
 

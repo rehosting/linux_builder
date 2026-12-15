@@ -34,6 +34,11 @@ let
     arm64 = { system = "aarch64"; machine = "virt"; cpu = "cortex-a57"; console = "ttyAMA0"; };
     mipsel = { system = "mipsel"; machine = "malta"; console = "ttyS0"; };
     mipseb = { system = "mips"; machine = "malta"; console = "ttyS0"; };
+    # The SMP variants boot 4 CPUs, as the MT VPEs of a 34K, and must say so.
+    # The VPEs run round-robin: QEMU halts and wakes a 34K's other VPEs from
+    # the one running dvpe/evpe, which loses wake-ups across vCPU threads.
+    mipsel_smp = { system = "mipsel"; machine = "malta"; cpu = "34Kf"; smp = 4; accel = "tcg,thread=single"; console = "ttyS0"; };
+    mipseb_smp = { system = "mips"; machine = "malta"; cpu = "34Kf"; smp = 4; accel = "tcg,thread=single"; console = "ttyS0"; };
     mips64el = { system = "mips64el"; machine = "malta"; cpu = "MIPS64R2-generic"; console = "ttyS0"; };
     mips64eb = { system = "mips64"; machine = "malta"; cpu = "MIPS64R2-generic"; console = "ttyS0"; };
     powerpc64 = { system = "ppc64"; machine = "pseries"; cpu = "power9"; console = "hvc0"; };
@@ -108,6 +113,8 @@ let
       timeout 120 qemu-system-${spec.system} \
         -M ${spec.machine} \
         ${lib.optionalString (spec ? cpu) "-cpu ${spec.cpu}"} \
+        ${lib.optionalString (spec ? smp) "-smp ${toString spec.smp}"} \
+        ${lib.optionalString (spec ? accel) "-accel ${spec.accel}"} \
         ${lib.optionalString (spec ? bios) "-bios ${qemu}/share/qemu/${spec.bios}"} \
         -m ${toString (spec.mem or 256)} -nographic -no-reboot \
         -kernel "$img" \
@@ -149,6 +156,13 @@ let
         exit 1
       fi
 
+      ${lib.optionalString (spec ? smp) ''
+        # 3. A machine with several CPUs brings them all up.
+        if ! grep -Eq "smp: Brought up .*[^0-9]${toString spec.smp} CPUs" boot.log; then
+          echo "FAIL ${version}/${target}: did not bring up ${toString spec.smp} CPUs" >&2
+          exit 1
+        fi
+      ''}
       # Assertion 2 can be satisfied two very different ways, and conflating
       # them overstates what a green cell proves. Record which one happened.
       #

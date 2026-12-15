@@ -60,6 +60,9 @@
       };
 
       matrix = import ./nix/matrix.nix;
+      # Variant target -> the target it extends (same arch, toolchain, perf).
+      variants = import ./nix/variants.nix;
+      baseOf = target: variants.${target} or target;
       configLib = import ./nix/config.nix { inherit pkgs; };
       sourceLib = import ./nix/source.nix { inherit pkgs; };
       mkKernel = import ./nix/kernel.nix { inherit pkgs kernelsmith; };
@@ -116,8 +119,8 @@
       # Per-cell record carrying everything the assembly needs.
       cellRecords = version: map
         (target:
-          let kernel = cells."kernel-${version}-${target}"; in {
-            inherit version target kernel;
+          let kernel = cells."kernel-${version}-${target}"; base = baseOf target; in {
+            inherit version target kernel base;
             # Carried so nix/lint.nix can re-run savedefconfig over exactly the
             # tree and fragment this cell was built from.
             src = sources.${version};
@@ -127,8 +130,10 @@
             };
             osi = analysisLib.osiConfig { inherit kernel version target; };
             cosi = analysisLib.cosiJson { inherit kernel version target; };
+            # A variant's perf is its base's (the same derivation, built once).
             perf = mkPerf {
-              inherit version target;
+              inherit version;
+              target = base;
               src = sources.${version};
               inherit (kernel) arch;
             };

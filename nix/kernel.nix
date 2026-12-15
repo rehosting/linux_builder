@@ -97,19 +97,23 @@ let
   toolchainArch = target:
     if lib.hasPrefix "powerpc" target then "powerpc64" else target;
 
+  # A variant target builds as the target it extends (nix/variants.nix).
+  variants = import ./variants.nix;
+
 in
 { version, target, src, config }:
 
 let
-  arch = shortArch.${target} or (throw "kernel.nix: no ARCH mapping for target ${target}");
-  boot = bootArtifact.${target} or null;
-  toolchain = kernelsmith.toolchainFor version (toolchainArch target);
+  base = variants.${target} or target;
+  arch = shortArch.${base} or (throw "kernel.nix: no ARCH mapping for target ${target}");
+  boot = bootArtifact.${base} or null;
+  toolchain = kernelsmith.toolchainFor version (toolchainArch base);
   crossPrefix = "${toolchain.target}-";
 
   # Trailing -Wno-error beats any -Werror the tree injects, at any depth.
   # Same technique kernelsmith's kernel.nix uses; it subsumes the ad-hoc
   # KCFLAGS/HOSTCFLAGS juggling _in_container_build.sh does for 4.10/powerpc.
-  ccShim = pkgs.runCommand "igloo-ccshim-${target}" { } ''
+  ccShim = pkgs.runCommand "igloo-ccshim-${base}" { } ''
     mkdir -p $out/bin
     for n in gcc cc; do
       if [ -x ${toolchain}/bin/${crossPrefix}$n ]; then
@@ -184,7 +188,7 @@ pkgs.stdenv.mkDerivation {
 
     # $out gets a vmlinux ONLY where it is the deliverable boot artifact, which
     # is what build.sh does; every other target ships just its boot image.
-    ${lib.optionalString (deliversVmlinux target) ''
+    ${lib.optionalString (deliversVmlinux base) ''
       cp build/vmlinux $out/vmlinux.${target}
       ${crossPrefix}strip $out/vmlinux.${target} || true
     ''}
@@ -224,7 +228,7 @@ pkgs.stdenv.mkDerivation {
     runHook postInstall
   '';
 
-  passthru = { inherit toolchain crossPrefix arch target version; };
+  passthru = { inherit toolchain crossPrefix arch target base version; };
 
   meta = {
     description = "IGLOO kernel ${version} for ${target} (kernelsmith toolchain, patch-series source)";

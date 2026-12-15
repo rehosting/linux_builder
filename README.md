@@ -5,8 +5,8 @@ The IGLOO kernels: pristine upstream release tarballs plus an explicit IGLOO
 patch series, cross-built by [kernelsmith][ks] for every target penguin
 emulates.
 
-Two kernel versions (`4.10`, `6.13`) across up to eleven targets — 19 buildable
-cells in all. Each cell ships a boot image, a `vmlinux`, a minimal kernel-devel
+Two kernel versions (`4.10`, `6.13`) across up to eleven targets, plus two
+variants — 21 buildable cells in all. Each cell ships a boot image, a `vmlinux`, a minimal kernel-devel
 tree, `perf`, and the OSI/COSI analysis artifacts penguin needs.
 
 [ks]: https://github.com/rehosting/kernelsmith
@@ -24,6 +24,22 @@ nix build .#kernels-latest                               # ...and as a tarball
 
 Cell names contain a `.`, which Nix parses as an attribute-path separator, so
 **the quoting above is mandatory** — `.#kernel-6.13-armel` does not resolve.
+
+## Variants
+
+A variant is an extra kernel for an arch: the arch's config plus a fragment,
+built with the same toolchain and shipped beside it under its own name. They
+are listed in [`nix/variants.nix`](nix/variants.nix).
+
+| variant | extends | config | for |
+|---|---|---|---|
+| `mipsel_smp`, `mipseb_smp` (6.13) | `mipsel`, `mipseb` | `mips32-smp.inc`: MIPS32 release 2, `CONFIG_MIPS_MT_SMP`, `NR_CPUS=8` | several CPUs on QEMU's malta, `-cpu 34Kf -smp N` |
+
+The `mipsel`/`mipseb` kernels stay MIPS32 release 1, so they run on release 1
+CPUs; the SMP variants need a release 2 CPU. A variant ships
+`vmlinux.<variant>`, `osi.<variant>.config` and `cosi.<variant>.json.xz`, and
+`<variant>.<version>` in kernel-devel-all; it has no perf of its own
+(`perf.<arch>` is the same binary).
 
 ## Where the source comes from
 
@@ -158,7 +174,7 @@ git tag -a nixdev_0.1.2 -m "..." && git push origin nixdev_0.1.2
 Both run the full matrix, and both are `push` events — so `nix-setup`'s
 skip-push default does not apply and every cell lands in the `rehosting-tools`
 Cachix. That is what lets downstream repos *substitute* these kernels instead
-of cross-building all 19 in their own CI.
+of cross-building all 21 in their own CI.
 
 ## Consumers
 
