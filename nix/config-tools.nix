@@ -6,7 +6,8 @@
 # runs afterwards and will silently drop any option whose dependencies are not
 # met. Three questions follow from that, and each gets a tool here:
 #
-#   config-required   Did every cell END UP with the options IGLOO needs?
+#   config-required   Did every cell END UP with the options IGLOO needs,
+#                     and without the ones that break it?
 #   config-explain    Where does CONFIG_X for this cell come from?
 #   config-redundant  Which lines I wrote are doing nothing?
 #
@@ -33,6 +34,24 @@ let
     CONFIG_KPROBES = "penguin's kprobe-based instrumentation";
     CONFIG_DEBUG_INFO = "dwarf2json builds the ISF from DWARF; no debug info, no ISF";
     CONFIG_SQUASHFS_XZ = "xz is the dominant squashfs compressor in firmware. CONFIG_SQUASHFS=y without it mounts nothing: firmware that loop-mounts a nested squashfs at boot fails EINVAL and reads downstream as a broken extraction, not a kernel config";
+  };
+
+  # The other half of the contract: options that must NOT end up enabled.
+  #
+  # All of these are user-access hardening -- they make user memory
+  # unreachable from kernel mode except inside uaccess helpers. That is the
+  # point of them, and it is also exactly what host-side introspection does:
+  # penguin reads guest user memory through QEMU's debug translation while the
+  # guest CPU is in kernel mode, so with any of these on, those reads fail.
+  # It is silent: the kernel builds and boots, and the host just stops seeing
+  # user memory. (4.10 armel shipped CPU_SW_DOMAIN_PAN=y and lost essentially
+  # every host-side user read until it was turned off.)
+  forbidden = {
+    CONFIG_CPU_SW_DOMAIN_PAN = "arm: user domain set to no-access in DACR while in the kernel; QEMU's debug translation honours DACR, so every host-side user read from kernel mode fails";
+    CONFIG_ARM_PAN = "arm (LPAE, v8.1+ CPUs): hardware PAN; same effect as CPU_SW_DOMAIN_PAN";
+    CONFIG_CPU_TTBR0_PAN = "arm (LPAE): TTBR0 walks disabled in kernel mode, so user mappings are unreachable from kernel context";
+    CONFIG_ARM64_SW_TTBR0_PAN = "arm64: TTBR0 points at a zero page table while in the kernel, so user mappings are unreachable from kernel context";
+    CONFIG_PPC_KUAP = "powerpc: AMR blocks kernel access to user pages outside uaccess, and QEMU's radix walk honours AMR";
   };
 
   # ---------------------------------------------------------------------
@@ -108,7 +127,7 @@ let
 
 in
 rec {
-  inherit required;
+  inherit required forbidden;
 
   # ---------------------------------------------------------------------
   # 1. THE GATE.
@@ -127,7 +146,7 @@ rec {
     pkgs.runCommand "igloo-config-required"
       {
         nativeBuildInputs = [ pkgs.python3 ];
-        meta.description = "assert every cell ends up with the options IGLOO needs";
+        meta.description = "assert every cell ends up with the options IGLOO needs, and none it cannot work with";
       } ''
       cat > check.py <<'EOF'
       import re, sys
@@ -138,6 +157,11 @@ rec {
           (opt: why: "    ${builtins.toJSON opt}: ${builtins.toJSON why},") required)}
       }
 
+      FORBIDDEN = {
+      ${lib.concatStringsSep "\n" (lib.mapAttrsToList
+          (opt: why: "    ${builtins.toJSON opt}: ${builtins.toJSON why},") forbidden)}
+      }
+
       cells = [c.split(':', 2) for c in sys.argv[1:]]
       failures = []
       for version, target, path in cells:
@@ -146,9 +170,15 @@ rec {
               got = vals.get(opt)
               if got in ('y', 'm'):
                   continue
-              failures.append((version, target, opt, got, why))
+              failures.append((version, target, opt, got, "needed for: " + why))
+          for opt, why in sorted(FORBIDDEN.items()):
+              got = vals.get(opt)
+              if got not in ('y', 'm'):
+                  continue
+              failures.append((version, target, opt, got, "must be off: " + why))
 
-      print("checked %d cells against %d required options" % (len(cells), len(REQUIRED)))
+      print("checked %d cells against %d required and %d forbidden options"
+            % (len(cells), len(REQUIRED), len(FORBIDDEN)))
       if not failures:
           print("all cells satisfy the IGLOO config contract")
           sys.exit(0)
@@ -158,12 +188,14 @@ rec {
       for version, target, opt, got, why in failures:
           state = "unset" if got is None else ("=" + got)
           print("  %s/%s  %s %s" % (version, target, opt, state))
-          print("      needed for: %s" % why)
+          print("      %s" % why)
       print("")
       print("NOTE: this reads the POST-olddefconfig .config, so an option can be")
       print("set in configs/ and still fail here -- olddefconfig drops options")
-      print("whose dependencies are unmet. Use `nix run .#config-explain` to see")
-      print("where the fragment sets it, then check what its dependencies need.")
+      print("whose dependencies are unmet, and turns on defaults nobody wrote")
+      print("down (a forbidden option is often a `default y`). Use")
+      print("`nix run .#config-explain` to see where the fragment sets it, then")
+      print("check its dependencies and defaults.")
       sys.exit(1)
       EOF
 
