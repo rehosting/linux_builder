@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Craig <lacraig3@gmail.com>
+Date: Tue, 22 Dec 2026 12:00:00 -0500
+Subject: [PATCH] sched/clock: start the generic sched_clock's wrap timer on 64-bit SMP MIPS
+
+64-bit SMP MIPS with CSRC_R4K selects both GENERIC_SCHED_CLOCK and
+HAVE_UNSTABLE_SCHED_CLOCK. Only the !HAVE_UNSTABLE_SCHED_CLOCK version of
+sched_clock_init() calls generic_sched_clock_init(), so the timer that
+extends the 32-bit CP0 counter to 64 bits never starts. At QEMU's 160 MHz
+sched_clock() falls back to its starting value every 26.8 seconds.
+
+After that the runqueue clock stands still until the counter passes its old
+maximum. Running tasks are charged no time and are not preempted by the tick.
+In a guest with two tasks that never sleep, one waited 73 s for the CPU.
+
+Call it from the other version too. Without GENERIC_SCHED_CLOCK it is an
+empty inline, so other architectures don't change.
+
+---
+diff --git a/kernel/sched/clock.c b/kernel/sched/clock.c
+--- a/kernel/sched/clock.c
++++ b/kernel/sched/clock.c
+@@ -212,6 +212,8 @@
+ 	 * can't really be out of sync.
+ 	 */
+ 	local_irq_disable();
++	/* Empty unless GENERIC_SCHED_CLOCK; starts the timer that handles wraps. */
++	generic_sched_clock_init();
+ 	__sched_clock_gtod_offset();
+ 	local_irq_enable();
+ 
