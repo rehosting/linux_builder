@@ -39,3 +39,7 @@ core/update-hypercall.h.patch
 core/add-igloo-settings.patch
 core/add-igloo-random.patch
 4.10/0044-random.c-honour-igloo-random-mode.patch
+4.10/0053-MIPS-VDSO-Fix-conversions-in-do_monotonic-do_monotonic_coars.patch
+4.10/0054-MIPS-VDSO-Add-implementation-of-clock_gettime-fallback.patch
+4.10/0055-MIPS-VDSO-Add-implementation-of-gettimeofday-fallback.patch
+4.10/0056-MIPS-VDSO-Fix-clobber-lists-in-fallback-code-paths.patch
