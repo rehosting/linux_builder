@@ -39,6 +39,7 @@ core/update-hypercall.h.patch
 core/add-igloo-settings.patch
 core/add-igloo-random.patch
 4.10/0044-random.c-honour-igloo-random-mode.patch
+4.10/0046-MIPS-kprobes-finish-probes-that-skip-the-delay-slot.patch
 4.10/0047-net-Fix-null-de-reference-of-device-refcount.patch
 4.10/0048-net-fix-memleak-in-register_netdevice.patch
 4.10/0049-devinet-fix-memleak-in-inetdev_init.patch
