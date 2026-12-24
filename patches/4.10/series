@@ -52,3 +52,4 @@ core/add-igloo-random.patch
 4.10/0056-MIPS-VDSO-Fix-clobber-lists-in-fallback-code-paths.patch
 4.10/0057-MIPS-Fix-mips_atomic_set-retry-condition.patch
 4.10/0058-MIPS-Save-static-registers-before-sysmips.patch
+4.10/0059-uprobes-x86-Fix-detection-of-32-bit-user-mode.patch
