@@ -18,8 +18,8 @@ Blank lines and `#` comments are ignored (quilt convention).
 
 | version | base | patches | of which shared |
 |---|---|---|---|
-| 4.10 | `v4.10` | 41 | 7 |
-| 6.13 | `v6.13` | 36 | 7 |
+| 4.10 | `v4.10` | 54 | 7 |
+| 6.13 | `v6.13` | 38 | 7 |
 
 ## How much is really shared — read this before assuming
 

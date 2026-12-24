@@ -50,3 +50,5 @@ core/add-igloo-random.patch
 4.10/0054-MIPS-VDSO-Add-implementation-of-clock_gettime-fallback.patch
 4.10/0055-MIPS-VDSO-Add-implementation-of-gettimeofday-fallback.patch
 4.10/0056-MIPS-VDSO-Fix-clobber-lists-in-fallback-code-paths.patch
+4.10/0057-MIPS-Fix-mips_atomic_set-retry-condition.patch
+4.10/0058-MIPS-Save-static-registers-before-sysmips.patch
