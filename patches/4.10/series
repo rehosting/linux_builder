@@ -39,3 +39,17 @@ core/update-hypercall.h.patch
 core/add-igloo-settings.patch
 core/add-igloo-random.patch
 4.10/0044-random.c-honour-igloo-random-mode.patch
+4.10/0046-MIPS-kprobes-finish-probes-that-skip-the-delay-slot.patch
+4.10/0047-net-Fix-null-de-reference-of-device-refcount.patch
+4.10/0048-net-fix-memleak-in-register_netdevice.patch
+4.10/0049-devinet-fix-memleak-in-inetdev_init.patch
+4.10/0050-ppp-unlock-all_ppp_mutex-before-registering-device.patch
+4.10/0051-macvlan-Fix-one-possible-double-free.patch
+4.10/0052-macvlan-fix-use-after-free-in-macvlan_common_newlink.patch
+4.10/0053-MIPS-VDSO-Fix-conversions-in-do_monotonic-do_monotonic_coars.patch
+4.10/0054-MIPS-VDSO-Add-implementation-of-clock_gettime-fallback.patch
+4.10/0055-MIPS-VDSO-Add-implementation-of-gettimeofday-fallback.patch
+4.10/0056-MIPS-VDSO-Fix-clobber-lists-in-fallback-code-paths.patch
+4.10/0057-MIPS-Fix-mips_atomic_set-retry-condition.patch
+4.10/0058-MIPS-Save-static-registers-before-sysmips.patch
+4.10/0059-uprobes-x86-Fix-detection-of-32-bit-user-mode.patch

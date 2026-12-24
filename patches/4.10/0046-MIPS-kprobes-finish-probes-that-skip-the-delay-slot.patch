@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Craig <lacraig3@gmail.com>
+Date: Tue, 22 Dec 2026 21:15:30 -0500
+Subject: [PATCH] MIPS: kprobes: finish probes that skip the delay slot
+
+When a probed branch has a nop in its delay slot there is nothing to
+single-step. kprobe_handler() then sets SKIP_DELAYSLOT and finishes the
+probe itself, without the second trap. That path has three bugs:
+
+- SKIP_DELAYSLOT is only ever cleared by a probe on another branch, but
+  kprobe_handler() tests it for every probe. After one such hit, a probe
+  on an ordinary instruction also skips its single-step, so the probed
+  instruction is never executed.
+
+- reset_current_kprobe() is not called. Every later probe on that CPU is
+  taken for a nested one: it is counted as missed and its handlers do
+  not run.
+
+- The interrupt enable bit that prepare_singlestep() clears is not
+  restored, so the probed function continues with interrupts disabled.
+
+The first two together crash the kernel. putname() starts with
+"beqz a0, ...; nop". Once a probe there has been hit, the next probed
+function runs without its first instruction, often the one that sets up
+the stack frame.
+
+Clear the flag at the start of prepare_singlestep(), and set it only once
+the branch has been evaluated. On the skip path, restore the interrupt
+bit and reset the current kprobe, as post_kprobe_handler() does. The
+nested case already restores the previous kprobe and needs only the
+interrupt bit.
+
+Fixes: 6457a396bbc2 ("MIPS Kprobes: Support branch instructions probing")
+---
+ arch/mips/kernel/kprobes.c | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/arch/mips/kernel/kprobes.c b/arch/mips/kernel/kprobes.c
+index f5c8bce..77958a8 100644
+--- a/arch/mips/kernel/kprobes.c
++++ b/arch/mips/kernel/kprobes.c
+@@ -214,16 +214,11 @@ static int evaluate_branch_instruction(struct kprobe *p, struct pt_regs *regs,
+ 	if (epc & 3)
+ 		goto unaligned;
+ 
+-	if (p->ainsn.insn->word == 0)
+-		kcb->flags |= SKIP_DELAYSLOT;
+-	else
+-		kcb->flags &= ~SKIP_DELAYSLOT;
+-
+ 	ret = __compute_return_epc_for_insn(regs, insn);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	if (ret == BRANCH_LIKELY_TAKEN)
++	if (p->ainsn.insn->word == 0 || ret == BRANCH_LIKELY_TAKEN)
+ 		kcb->flags |= SKIP_DELAYSLOT;
+ 
+ 	kcb->target_epc = regs->cp0_epc;
+@@ -242,6 +237,9 @@ static void prepare_singlestep(struct kprobe *p, struct pt_regs *regs,
+ {
+ 	int ret = 0;
+ 
++	/* The flag describes this probe only, not the last one on this CPU */
++	kcb->flags &= ~SKIP_DELAYSLOT;
++
+ 	regs->cp0_status &= ~ST0_IE;
+ 
+ 	/* single step inline if the instruction is a break */
+@@ -322,6 +320,7 @@ static int __kprobes kprobe_handler(struct pt_regs *regs)
+ 			kcb->kprobe_status = KPROBE_REENTER;
+ 			if (kcb->flags & SKIP_DELAYSLOT) {
+ 				resume_execution(p, regs, kcb);
++				regs->cp0_status |= kcb->kprobe_saved_SR;
+ 				restore_previous_kprobe(kcb);
+ 				preempt_enable_no_resched();
+ 			}
+@@ -374,6 +373,8 @@ ss_probe:
+ 		if (p->post_handler)
+ 			p->post_handler(p, regs, 0);
+ 		resume_execution(p, regs, kcb);
++		regs->cp0_status |= kcb->kprobe_saved_SR;
++		reset_current_kprobe();
+ 		preempt_enable_no_resched();
+ 	} else
+ 		kcb->kprobe_status = KPROBE_HIT_SS;
